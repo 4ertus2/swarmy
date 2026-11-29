@@ -18,10 +18,11 @@ import make_chat  # noqa: E402
 from spec import CODE_SPEC  # noqa: E402
 
 
-def install_chat(chat):
-    """Inject the chat function into the local loop (it has no provider imports)."""
+def install_chat(chat, roles_path=None):
+    """Inject chat and load the declarative roles into the local loop."""
     import multiagent
     multiagent.chat = chat
+    multiagent.configure_roles(roles_path or ROOT / "roles.json")
     return multiagent
 
 
@@ -48,6 +49,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=900, help="seconds per role call")
     ap.add_argument("--model-label", default=os.environ.get("MULTIAGENT_MODEL", "local-llama.cpp"),
                     help="label exported as MULTIAGENT_MODEL and recorded in result.json")
+    ap.add_argument("--roles", default=str(ROOT / "roles.json"),
+                    help="path to the roles JSON array")
     args = ap.parse_args()
 
     os.environ.setdefault("MULTIAGENT_WS", str(RUN / "ws"))
@@ -55,9 +58,14 @@ def main():
     os.environ.setdefault("MULTIAGENT_STRICT_FORMAT", "1")
     os.environ["MULTIAGENT_MODEL"] = args.model_label
 
+    roles_path = Path(args.roles).resolve()
+    if not roles_path.exists():
+        raise SystemExit(f"roles file not found: {roles_path}")
+    os.environ.setdefault("MULTIAGENT_ROLES", str(roles_path))
+
     base_url = args.llm_url.rstrip("/")
     chat = make_chat.make_chat(base_url, args.max_tokens, args.timeout)
-    multiagent = install_chat(chat)
+    multiagent = install_chat(chat, roles_path)
     task = Path(args.task).resolve()
     public = Path(args.public).resolve() if args.public else None
     private = Path(args.private).resolve() if args.private else None
@@ -65,7 +73,8 @@ def main():
         raise SystemExit(f"task file not found: {task}")
 
     RUN.mkdir(parents=True, exist_ok=True)
-    print(f"[solve] {RUN}  task={task}  llm={base_url}  model={args.model_label}", flush=True)
+    print(f"[solve] {RUN}  task={task}  llm={base_url}  model={args.model_label}  "
+          f"roles={roles_path}", flush=True)
     if not wait_ready(base_url):
         raise SystemExit("llama-server is not ready")
 
@@ -81,6 +90,7 @@ def main():
     rec = {
         "run_dir": str(RUN), "task": str(task),
         "model": args.model_label,
+        "roles": str(roles_path),
         "llm_url": base_url, "max_tokens": args.max_tokens, "timeout": args.timeout,
         "public": str(public) if public else None,
         "private": str(private) if private else None,

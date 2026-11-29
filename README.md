@@ -32,13 +32,37 @@ python3 solve.py --task /path/to/task.md \
 ```
 
 `--task` is required. `--public`, `--private`, `--llm-url`, `--max-tokens`,
-`--timeout`, and `--model-label` are explicit parameters with the defaults shown
-above. `--model-label` is exported as `MULTIAGENT_MODEL` and recorded in both
+`--timeout`, `--model-label`, and `--roles` are explicit parameters with the defaults
+shown above. `--model-label` is exported as `MULTIAGENT_MODEL` and recorded in both
 `result.json` and the transcript, so runs with different models stay distinguishable.
 Relative test paths are resolved against the current working directory. `solve.py` creates a fresh
 top-level `run-<datetime>/` directory and prints the full result to stdout. It writes
 exactly one file there: `result.json`. `multiagent_solve` owns everything under that
 directory's `ws/` subtree.
+
+## Roles
+
+`roles.json` is a JSON array. This is the declarative part of the runner;
+`multiagent.py` keeps the imperative parts (parsing, workspace writes, loop).
+Array order is execution order within each `stage`:
+
+| stage | when it runs |
+|---|---|
+| `bootstrap` | before the first manager call, in array order |
+| `manage` | after each worker batch, in array order |
+| `loop` | each iteration, in array order, on the manager-selected task |
+| `helper` | called by id from Python (`cutoff_summary`) |
+| `finalize` | at the end, in array order |
+
+Each role declares `id`, `stage`, `behavior`, `temperature`, `system`, and
+`sections`; optional fields are `strict`, `transcript`, `extends`, and `enabled`.
+`behavior` selects one of the Python handlers: `plan`, `ideate`, `manage`,
+`implement`, `summarize_cutoff`. Adding or reordering worker entries therefore
+changes the run without changing Python, as long as their behavior is known.
+`system` may use `{{domain}}`, `{{solver_system}}`, `{{sections}}`, and
+`{{strict_rule}}`; `sections` may be a list or a `code`/`math` map. The shipped
+array reproduces the original role sequence exactly. Use `--roles` to select a
+different array for experiments.
 
 Grading runs only when `--private` points to an existing JSONL file. Without
 `--public`, in-loop sample feedback and public grading are disabled.
@@ -50,10 +74,11 @@ which scored 66/66 with zero truncations versus 24/66 at 8192/2048. `make_chat.p
 builds the chat function and calls `POST /slots/0?action=erase` before every role;
 `solve.py` injects it into the local `multiagent.py` loop.
 
-The loop is copied verbatim from GVS5H `codebase/v2-current/escalation/multiagent.py`
-(only its `orchestrator.chat` import was replaced by an injected global). `spec.py`
-holds the two `CODE_SPEC` fields that loop actually uses. No GVS5H checkout is needed
-to run the harness.
+The loop is derived from GVS5H `codebase/v2-current/escalation/multiagent.py`:
+its prompts and role order now live in `roles.json`, while parsing, workspace writes
+and control flow stay in the local `multiagent.py`. `spec.py` holds the two
+`CODE_SPEC` fields that loop actually uses. No GVS5H checkout is needed to run the
+harness.
 
 The watcher follows the newest
 top-level `run-*` directory (override with `RUN_DIR=/abs/path`) and stops when

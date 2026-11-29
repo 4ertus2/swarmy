@@ -12,8 +12,32 @@ import json
 import hashlib
 import subprocess
 
+import roles as role_config
+
 # Chat transport is injected by solve.py; this loop has no provider dependencies.
 chat = None
+
+ROLES = None
+DEFAULT_ROLES_PATH = role_config.DEFAULT_PATH
+
+
+def configure_roles(path=None):
+    """Load the declarative roles file; array order defines execution order."""
+    global ROLES
+    ROLES = role_config.load_roles(path or DEFAULT_ROLES_PATH)
+    return ROLES
+
+
+def _roles():
+    global ROLES
+    if ROLES is None:
+        configure_roles()
+    return ROLES
+
+
+def _role(role_id):
+    return _roles().get(role_id)
+
 
 MODEL = os.environ.get("MULTIAGENT_MODEL", "groq:qwen/qwen3.6-27b")
 MAX_ITERS = int(os.environ.get("MULTIAGENT_MAX_ITERS", "10"))
@@ -25,13 +49,10 @@ def _strict():
         STRICT_FORMAT == "auto" and any(s in MODEL.lower() for s in ("muse", "glimmer")))
 
 
-def _format_rule(first, *rest):
-    others = "".join(f", then the literal line '### {r}'" for r in rest)
-    return ("\n\nTHE FORMAT IS MANDATORY AND YOUR REPLY IS PARSED BY A PROGRAM. "
-            f"Begin your reply with the literal line '### {first}'{others}. "
-            "Write nothing before the first header and nothing outside these sections. "
-            "Do NOT solve the problem and do NOT write code -- a later worker does that. "
-            "A reply without these exact header lines is discarded.")
+def _role_system(role, spec):
+    return role_config.render_system(role, spec, _strict())
+
+
 MAX_TASKS = int(os.environ.get("MULTIAGENT_MAX_TASKS", "12"))  # cap on live task list
 WS_ROOT = os.environ.get("MULTIAGENT_WS", os.path.abspath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "runs", "ws")))
@@ -168,22 +189,13 @@ def _add_tasks(tasks, descs):
             have.add(d.lower())
 
 
-def _primary_plan(problem, spec, ws, log):
-    kind = spec["kind"]
-    sys = (
-        "You are the PRIMARY orchestrator (manager) of a small team of workers, all "
-        f"expert at {'competitive programming' if kind == 'code' else 'olympiad mathematics'}. "
-        "Given a problem, produce a short overarching plan to solve it, then a task list "
-        "the workers can pick up. Respond with EXACTLY these sections:\n"
-        "### PLAN\n<3-6 sentence strategy>\n"
-        "### TASKS\n<3-6 bullet tasks, each a concrete unit of work>"
-    )
-    if _strict():
-        sys += _format_rule("PLAN", "TASKS")
-    reply = _chat(ws, "primary_plan", [
+def _primary_plan(problem, spec, ws, log, role=None):
+    role = role or _role("primary_plan")
+    sys = _role_system(role, spec)
+    reply = _chat(ws, role["id"], [
         {"role": "system", "content": sys},
         {"role": "user", "content": problem},
-    ], temperature=0.3)
+    ], temperature=role["temperature"])
     sec = _sections(reply)
     _write(ws, "plan.md", (sec.get("PLAN") or reply.strip())[:MAX_PLAN_CHARS])
     tasks = []
@@ -192,62 +204,31 @@ def _primary_plan(problem, spec, ws, log):
     return tasks
 
 
-def _ideation_worker(problem, spec, ws, log):
-    sys = (
-        "You are the FIRST WORKER. Do NOT solve the problem and do NOT write any code. "
-        "Just think about it: identify the core difficulty, then list SEVERAL DISTINCT "
-        "candidate approaches (genuinely different algorithms / data structures / problem "
-        "reductions, not variations of one idea), and note pitfalls for each. Describe each "
-        "approach in prose only -- absolutely no code blocks; a later worker will implement. "
-        "Respond with EXACTLY:\n### NOTES\n<your analysis>\n"
-        "### NEXT\n<bullet list of distinct approaches to try next>"
-    )
-    if _strict():
-        sys += _format_rule("NOTES", "NEXT")
-    reply = _chat(ws, "ideation", [
+def _ideation_worker(problem, spec, ws, log, role=None):
+    role = role or _role("ideation")
+    sys = _role_system(role, spec)
+    reply = _chat(ws, role["id"], [
         {"role": "system", "content": sys},
         {"role": "user", "content": f"PROBLEM:\n{problem}\n\nPLAN:\n{_read(ws, 'plan.md')}"},
-    ], temperature=0.4)
+    ], temperature=role["temperature"])
     sec = _sections(reply)
     _append(ws, "notes.md",
-            f"\n## ideation\n{_strip_code(sec.get('NOTES') or reply.strip())[:MAX_PLAN_CHARS * 2]}\n")
+            f"\n## {role['id']}\n{_strip_code(sec.get('NOTES') or reply.strip())[:MAX_PLAN_CHARS * 2]}\n")
     proposals = [_strip_code(p) for p in _bullets(sec.get("NEXT", ""))]
     log(f"    [worker:ideate] proposed {len(proposals)} approaches")
     return proposals
 
 
-def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log):
+def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role=None):
+    role = role or _role("primary_manage")
     kind = spec["kind"]
     cur = _read(ws, "solution.py" if kind == "code" else "answer.md").strip()
     task_lines = "\n".join(
         f"- [{'done' if t['status'] == 'done' else 'todo'}] {t['desc']}" for t in tasks
     ) or "(none)"
     prop_lines = "\n".join(f"- {p}" for p in proposals) or "(none)"
-    sys = (
-        "You are the PRIMARY orchestrator and manager. You OWN the task list and decide "
-        "when the problem is solved. Review the current progress and the latest worker's "
-        "result, then:\n"
-        "- The LATEST WORKER RESULT may include a SAMPLE TESTS verdict from actually running "
-        "the code. Treat it as ground truth: only set STATUS 'done' if the solution PASSED the "
-        "sample tests; if it FAILED, you MUST set STATUS 'continue' and choose a task that "
-        "fixes the failing case or switches to a different approach.\n"
-        "- If the current solution/answer is complete and correct, set STATUS to 'done'.\n"
-        "- Otherwise CURATE the task list: merge duplicates, drop finished or irrelevant "
-        "items, mark completed ones [done], and fold in ONLY genuinely new sub-tasks from "
-        "the proposals. Then choose the single most valuable next task.\n"
-        "- IMPORTANT: if the current solution keeps failing, or the last worker made no real "
-        "progress, do NOT keep refining the same idea. Switch to a DIFFERENT approach "
-        "(a different algorithm / data structure / reduction) from the notes, or ask for a "
-        "new one. You have many rounds -- use them to try distinct approaches, not to polish "
-        "a stuck one.\n"
-        "Respond with EXACTLY these sections:\n"
-        "### STATUS\n<done|continue>\n"
-        "### NEXT\n<exact text of the ONE task to do next; omit if done>\n"
-        "### TASKS\n<curated list, one per line, each '- [done] ...' or '- [todo] ...'>"
-    )
-    if _strict():
-        sys += _format_rule("STATUS", "NEXT", "TASKS")
-    reply = _chat(ws, "primary_manage", [
+    sys = _role_system(role, spec)
+    reply = _chat(ws, role["id"], [
         {"role": "system", "content": sys},
         {"role": "user", "content": (
             f"PROBLEM:\n{problem}\n\nCURRENT {'SOLUTION' if kind == 'code' else 'ANSWER'}:\n"
@@ -255,7 +236,7 @@ def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log):
             f"CURRENT TASK LIST:\n{task_lines}\n\nLATEST WORKER RESULT: {last_summary}\n\n"
             f"PROPOSED NEW STEPS:\n{prop_lines}"
         )},
-    ], temperature=0.2)
+    ], temperature=role["temperature"])
     sec = _sections(reply)
     curated = _parse_tasks(sec.get("TASKS", "")) or tasks
     status = "done" if sec.get("STATUS", "").strip().lower().startswith("done") else "continue"
@@ -273,65 +254,36 @@ def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log):
 
 
 def _summarize_cutoff(ws, reply, task_desc):
+    role = _roles().first("summarize_cutoff")
     txt = _strip_think(reply) or reply
     snippet = txt if len(txt) <= 9000 else txt[:3500] + "\n...[middle omitted]...\n" + txt[-5500:]
-    sysmsg = (
-        "A worker's solution attempt was CUT OFF when it hit the token limit. Summarize its "
-        "partial attempt in 3-5 sentences: which approach it was pursuing, what it established "
-        "or ruled out, how far it got, and what remained unfinished. Be concrete so another "
-        "worker can resume or judge it. Do NOT try to finish the solution yourself."
-    )
-    s = _chat(ws, "cutoff_summary", [
+    sysmsg = _role_system(role, {})
+    s = _chat(ws, role["id"], [
         {"role": "system", "content": sysmsg},
         {"role": "user", "content": f"TASK: {task_desc}\n\nCUT-OFF ATTEMPT:\n{snippet}"},
-    ], temperature=0.2)
+    ], temperature=role["temperature"])
     return _strip_think(s).strip() or "(the cut-off attempt could not be summarized)"
 
 
-def _worker(problem, spec, ws, task, log, finalize=False):
+def _worker(problem, spec, ws, task, log, role=None, finalize=False):
+    role = role or _role("finalize" if finalize else "worker")
     kind = spec["kind"]
     cur = _read(ws, "solution.py" if kind == "code" else "answer.md")
-    notes_fmt = (
-        "### NOTES\n<the COMPLETE notes file, rewritten. You are shown the current NOTES "
-        "above: fold your findings into them, keep what still matters, and DELETE anything "
-        "superseded, disproven, or now obvious. This REPLACES the file, so whatever you omit "
-        "is gone. Organise it as '- **Topic:** ...' bullets, under ~800 words. Do NOT use "
-        "markdown headings (#, ##), bold-only lines, or ALLCAPS: lines anywhere inside this "
-        "section -- the reply is split on those, so they would truncate your notes.>\n"
-    )
-    if kind == "code":
-        out_fmt = (
-            "### CODE\n```python\n<the FULL updated self-contained program>\n```\n"
-            + notes_fmt +
-            "### NEXT\n<bullet list of remaining steps, or 'none'>\n### STATUS\n<solved|continue>"
-        )
-    else:
-        out_fmt = (
-            "### ANSWER\n<full worked solution, ending with the exact final "
-            "ANSWER: line your instructions require>\n"
-            + notes_fmt +
-            "### NEXT\n<bullet list of remaining checks, or 'none'>\n### STATUS\n<solved|continue>"
-        )
     goal = (
         "Produce the DEFINITIVE final solution now, using all notes and current work."
         if finalize else f"Complete this task: {task['desc']}"
     )
-    sys = (
-        f"You are a WORKER subagent, {spec['solver_system']} "
-        "You share a workspace with the team. Build on the current work and notes where "
-        "useful -- but if your task is to try a different approach, write a FRESH solution "
-        "for that approach instead of patching the stuck one. "
-        f"Respond with EXACTLY these sections:\n{out_fmt}"
-    )
+    sys = _role_system(role, spec)
     wmeta = {}
-    reply = _chat(ws, "finalize" if finalize else f"worker:{task['id']}", [
+    call_id = role.get("transcript", role["id"]).format(task_id=task["id"])
+    reply = _chat(ws, call_id, [
         {"role": "system", "content": sys},
         {"role": "user", "content": (
             f"PROBLEM:\n{problem}\n\nPLAN:\n{_read(ws, 'plan.md')}\n\n"
             f"NOTES:\n{_read(ws, 'notes.md')}\n\nCURRENT WORK:\n{cur or '(none yet)'}\n\n"
             f"YOUR TASK: {goal}"
         )},
-    ], temperature=0.2, meta=wmeta)
+    ], temperature=role["temperature"], meta=wmeta)
     sec = _sections(reply)
     wrote = False
     if kind == "code":
@@ -412,6 +364,14 @@ def _sample_feedback(res):
 
 def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
     log = log or (lambda *a, **k: None)
+    rs = _roles()
+    bootstrap = rs.ordered("bootstrap")
+    managers = rs.ordered("manage")
+    loop_workers = rs.ordered("loop")
+    finalizers = rs.ordered("finalize")
+    if not (bootstrap and managers and loop_workers and finalizers):
+        raise ValueError("roles.json needs a role in each of bootstrap, manage, loop, finalize")
+
     ws = os.path.join(WS_ROOT, _slug(problem_text))
     os.makedirs(ws, exist_ok=True)
     for f in ("task.md", "notes.md", "transcript.jsonl", "plan.md",
@@ -419,12 +379,22 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
         _write(ws, f, "")
     _write(ws, "task.md", problem_text)
     _record(ws, {"_meta": True, "t": time.time(), "model": MODEL,
-                 "kind": spec["kind"], "max_iters": MAX_ITERS, "problem": problem_text})
+                 "kind": spec["kind"], "max_iters": MAX_ITERS, "problem": problem_text,
+                 "roles_path": str(rs.path), "roles": [r["id"] for r in rs.all]})
 
-    tasks = _primary_plan(problem_text, spec, ws, log)
-    proposals = _ideation_worker(problem_text, spec, ws, log)
-    status, next_desc, tasks = _primary_manage(
-        problem_text, spec, ws, tasks, proposals, "ideation complete", log)
+    tasks, proposals = [], []
+    for role in bootstrap:
+        if role["behavior"] == "plan":
+            tasks = _primary_plan(problem_text, spec, ws, log, role=role)
+        elif role["behavior"] == "ideate":
+            proposals.extend(_ideation_worker(problem_text, spec, ws, log, role=role))
+        else:
+            raise ValueError(f"bootstrap role {role['id']}: bad behavior {role['behavior']}")
+
+    status, next_desc = "continue", ""
+    for role in managers:
+        status, next_desc, tasks = _primary_manage(
+            problem_text, spec, ws, tasks, proposals, "ideation complete", log, role=role)
     _save_tasks(ws, tasks)
 
     iters, prev_desc = 0, None
@@ -435,15 +405,25 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
         prev_desc = next_desc
         iters += 1
         task = {"id": iters, "desc": next_desc, "status": "in_progress", "result": ""}
-        _, nexts, summary, wrote = _worker(problem_text, spec, ws, task, log)
+        nexts, summaries, wrote = [], [], False
+        for role in loop_workers:
+            _, these_nexts, summary, did_write = _worker(
+                problem_text, spec, ws, task, log, role=role)
+            for n in these_nexts:
+                if n not in nexts:
+                    nexts.append(n)
+            summaries.append(summary)
+            wrote = wrote or did_write
+        summary = "\n".join(summaries)
         res = None
         if spec["kind"] == "code" and tests and wrote:
             res = _run_samples(ws, tests)
             if res.get("ran"):
                 summary = _sample_feedback(res) + summary
                 log(f"    [samples] {res['passed']}/{res['total']} public tests passed")
-        status, next_desc, tasks = _primary_manage(
-            problem_text, spec, ws, tasks, nexts, summary, log)
+        for role in managers:
+            status, next_desc, tasks = _primary_manage(
+                problem_text, spec, ws, tasks, nexts, summary, log, role=role)
         if res and res.get("ran") and res["passed"] < res["total"] and status == "done":
             status = "continue"
             if not next_desc:
@@ -454,7 +434,9 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
     if status == "done" and _has_answer(ws, spec):
         log("    [finalize] skipped (primary marked done)")
     else:
-        _worker(problem_text, spec, ws, {"id": 0, "desc": "finalize"}, log, finalize=True)
+        for role in finalizers:
+            _worker(problem_text, spec, ws, {"id": 0, "desc": "finalize"},
+                    log, role=role, finalize=True)
 
     if status_out is not None:
         status_out["ws"] = ws
