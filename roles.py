@@ -1,0 +1,110 @@
+"""Declarative role configuration for the swarmy runner.
+
+``roles.json`` is a JSON array. Array order is execution order within each
+stage; see README.md. This module only loads, validates and renders that data.
+All parsing, workspace writes and loop control stay in multiagent.py.
+"""
+
+import copy
+import json
+import re
+from pathlib import Path
+
+DEFAULT_PATH = Path(__file__).with_name("roles.json")
+STAGES = ("bootstrap", "manage", "loop", "helper", "finalize")
+BEHAVIORS = ("plan", "ideate", "manage", "implement", "summarize_cutoff")
+_PLACEHOLDER = re.compile(r"{{([A-Za-z_]+)}}")
+
+
+def format_rule(first, *rest):
+    others = "".join(f", then the literal line '### {r}'" for r in rest)
+    return ("\n\nTHE FORMAT IS MANDATORY AND YOUR REPLY IS PARSED BY A PROGRAM. "
+            f"Begin your reply with the literal line '### {first}'{others}. "
+            "Write nothing before the first header and nothing outside these sections. "
+            "Do NOT solve the problem and do NOT write code -- a later worker does that. "
+            "A reply without these exact header lines is discarded.")
+
+
+def render_system(role, spec, strict):
+    """Render a role's system prompt from its declarative sections and variables."""
+    sections = role.get("sections", [])
+    if isinstance(sections, dict):
+        sections = sections.get(spec.get("kind"), sections.get("default", []))
+    section_text = "\n".join(f"### {s['name']}\n{s['body']}" for s in sections)
+    strict_rule = format_rule(*[s["name"] for s in sections]) if strict and role.get("strict") else ""
+    values = {
+        "domain": "competitive programming" if spec.get("kind") == "code" else "olympiad mathematics",
+        "solver_system": spec.get("solver_system", ""),
+        "sections": section_text,
+        "strict_rule": strict_rule,
+    }
+    text = role["system"]
+    for key, value in values.items():
+        text = text.replace("{{" + key + "}}", str(value))
+    unresolved = _PLACEHOLDER.findall(text)
+    if unresolved:
+        raise ValueError(f"role {role['id']}: unresolved placeholders {unresolved}")
+    return text
+
+
+class Roles:
+    def __init__(self, entries, path):
+        self.path = Path(path)
+        self.all = entries
+        self.by_id = {r["id"]: r for r in entries}
+
+    def get(self, role_id):
+        try:
+            return self.by_id[role_id]
+        except KeyError:
+            raise ValueError(f"unknown role id: {role_id}") from None
+
+    def first(self, behavior):
+        for role in self.all:
+            if role.get("behavior") == behavior and role.get("enabled", True):
+                return role
+        raise ValueError(f"no enabled role with behavior: {behavior}")
+
+    def ordered(self, stage):
+        return [r for r in self.all if r["stage"] == stage and r.get("enabled", True)]
+
+
+def _resolve(item, by_id, seen=None):
+    seen = seen or set()
+    if "extends" not in item:
+        return copy.deepcopy(item)
+    parent_id = item["extends"]
+    if parent_id in seen:
+        raise ValueError(f"cyclic role inheritance: {parent_id}")
+    if parent_id not in by_id:
+        raise ValueError(f"role {item.get('id')} extends unknown role {parent_id}")
+    parent = _resolve(by_id[parent_id], by_id, seen | {parent_id})
+    parent.update(copy.deepcopy({k: v for k, v in item.items() if k != "extends"}))
+    return parent
+
+
+def load_roles(path=None):
+    p = Path(path or DEFAULT_PATH).resolve()
+    doc = json.loads(p.read_text())
+    raw = doc["roles"] if isinstance(doc, dict) else doc
+    if not isinstance(raw, list):
+        raise ValueError(f"roles file must be a JSON array: {p}")
+    by_id = {r["id"]: r for r in raw if isinstance(r, dict) and "id" in r}
+    resolved = []
+    for item in raw:
+        role = _resolve(item, by_id)
+        for key in ("id", "stage", "behavior", "system", "temperature"):
+            if key not in role:
+                raise ValueError(f"role missing {key}: {role}")
+        if role["stage"] not in STAGES:
+            raise ValueError(f"role {role['id']}: unknown stage {role['stage']}")
+        if role["behavior"] not in BEHAVIORS:
+            raise ValueError(f"role {role['id']}: unknown behavior {role['behavior']}")
+        role.setdefault("enabled", True)
+        role.setdefault("strict", False)
+        role.setdefault("sections", [])
+        resolved.append(role)
+    ids = [r["id"] for r in resolved]
+    if len(ids) != len(set(ids)):
+        raise ValueError(f"duplicate role ids: {ids}")
+    return Roles(resolved, p)
