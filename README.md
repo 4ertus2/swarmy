@@ -1,7 +1,7 @@
 # swarmy — local swarm AI runner
 
 One llama.cpp process, one slot, fresh context per role, shared on-disk ledger.
-The role loop is derived from GVS5H's multi-agent escalation harness, but this repo
+The role loop is derived from [GVS5H](https://github.com/slee-persis/GVS5H)'s multi-agent escalation harness, but this repo
 is a standalone runner for swarm-style solving of any task.
 
 The solver reads a task statement directly from wherever you point `--task`,
