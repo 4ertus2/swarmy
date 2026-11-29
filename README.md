@@ -32,13 +32,38 @@ python3 solve.py --task /path/to/task.md \
 ```
 
 `--task` is required. `--public`, `--private`, `--llm-url`, `--max-tokens`,
-`--timeout`, `--model-label`, and `--roles` are explicit parameters with the defaults
-shown above. `--model-label` is exported as `MULTIAGENT_MODEL` and recorded in both
-`result.json` and the transcript, so runs with different models stay distinguishable.
-Relative test paths are resolved against the current working directory. `solve.py` creates a fresh
+`--timeout`, `--model-label`, `--config`, and `--roles` are explicit parameters with
+the defaults shown above. `--model-label` overrides `multiagent.json`'s `model` and
+is recorded in both `result.json` and the transcript, so runs with different models
+stay distinguishable. `--config` selects a runtime config file; `--roles` overrides
+that config's `roles` path. Relative test paths are resolved against the current
+working directory. `solve.py` creates a fresh
 top-level `run-<datetime>/` directory and prints the full result to stdout. It writes
 exactly one file there: `result.json`. `multiagent_solve` owns everything under that
 directory's `ws/` subtree.
+
+## Configuration
+
+`multiagent.json` holds the runtime settings that used to come from
+`MULTIAGENT_*` environment variables:
+
+```json
+{
+  "model": "local-llama.cpp",
+  "max_iters": 4,
+  "strict_format": true,
+  "max_tasks": 12,
+  "workspace": "run/ws",
+  "roles": "roles.json"
+}
+```
+
+`strict_format` may be `true`, `false`, or `"auto"` (detect from the model name).
+Relative paths in the config resolve against the config file's directory, so
+`workspace` is the project-local `run/ws` scratch directory. `solve.py` still forces
+its own `run-<datetime>/ws` per run via `ws_root`; `workspace` is the fallback for
+direct API use. Load a different file with `--config`. No `MULTIAGENT_*` variables
+are read by the runner anymore.
 
 ## Roles
 
@@ -75,10 +100,10 @@ builds the chat function and calls `POST /slots/0?action=erase` before every rol
 `solve.py` injects it into the local `multiagent.py` loop.
 
 The loop is derived from GVS5H `codebase/v2-current/escalation/multiagent.py`:
-its prompts and role order now live in `roles.json`, while parsing, workspace writes
-and control flow stay in the local `multiagent.py`. `spec.py` holds the two
-`CODE_SPEC` fields that loop actually uses. No GVS5H checkout is needed to run the
-harness.
+its prompts and role order live in `roles.json`, its runtime settings in
+`multiagent.json`, while parsing, workspace writes and control flow stay in the
+local `multiagent.py`. `spec.py` holds the two `CODE_SPEC` fields that loop
+actually uses. No GVS5H checkout is needed to run the harness.
 
 The watcher follows the newest
 top-level `run-*` directory (override with `RUN_DIR=/abs/path`) and stops when

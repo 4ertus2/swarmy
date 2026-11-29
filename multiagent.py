@@ -12,13 +12,24 @@ import json
 import hashlib
 import subprocess
 
+import config as agent_config
 import roles as role_config
 
 # Chat transport is injected by solve.py; this loop has no provider dependencies.
 chat = None
 
+CONFIG = None
 ROLES = None
+DEFAULT_CONFIG_PATH = agent_config.DEFAULT_PATH
 DEFAULT_ROLES_PATH = role_config.DEFAULT_PATH
+
+
+def configure(config_path=None, roles_path=None):
+    """Load runtime config plus its roles; returns the config."""
+    global CONFIG
+    CONFIG = agent_config.load_config(config_path or DEFAULT_CONFIG_PATH)
+    configure_roles(roles_path or CONFIG.roles)
+    return CONFIG
 
 
 def configure_roles(path=None):
@@ -26,6 +37,13 @@ def configure_roles(path=None):
     global ROLES
     ROLES = role_config.load_roles(path or DEFAULT_ROLES_PATH)
     return ROLES
+
+
+def _config():
+    global CONFIG
+    if CONFIG is None:
+        configure()
+    return CONFIG
 
 
 def _roles():
@@ -39,23 +57,15 @@ def _role(role_id):
     return _roles().get(role_id)
 
 
-MODEL = os.environ.get("MULTIAGENT_MODEL", "groq:qwen/qwen3.6-27b")
-MAX_ITERS = int(os.environ.get("MULTIAGENT_MAX_ITERS", "10"))
-STRICT_FORMAT = os.environ.get("MULTIAGENT_STRICT_FORMAT", "auto")
-
-
 def _strict():
-    return STRICT_FORMAT == "1" or (
-        STRICT_FORMAT == "auto" and any(s in MODEL.lower() for s in ("muse", "glimmer")))
+    strict = _config().strict_format
+    if strict == "auto":
+        return any(s in _config().model.lower() for s in ("muse", "glimmer"))
+    return bool(strict)
 
 
 def _role_system(role, spec):
     return role_config.render_system(role, spec, _strict())
-
-
-MAX_TASKS = int(os.environ.get("MULTIAGENT_MAX_TASKS", "12"))  # cap on live task list
-WS_ROOT = os.environ.get("MULTIAGENT_WS", os.path.abspath(os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "runs", "ws")))
 
 
 # --- workspace helpers -----------------------------------------------------
@@ -88,7 +98,7 @@ def _record(ws, rec):
 
 def _chat(ws, role, messages, temperature, meta=None):
     m = meta if meta is not None else {}
-    resp = chat(MODEL, messages, temperature=temperature, meta=m)
+    resp = chat(_config().model, messages, temperature=temperature, meta=m)
     _record(ws, {"t": time.time(), "role": role, "request": messages, "response": resp,
                  "reasoning": m.get("reasoning"), "thinking_blocks": m.get("thinking_blocks"),
                  # Anthropic returns a SUMMARY of the thinking; vLLM/DashScope return the real
@@ -157,7 +167,7 @@ def _parse_tasks(text):
             desc, status = b, "pending"
         if desc:
             out.append({"id": len(out) + 1, "desc": desc, "status": status, "result": ""})
-    return out[:MAX_TASKS]
+    return out[:_config().max_tasks]
 
 
 ANS_RE = re.compile(r"ANSWER:\s*\S", re.I)
@@ -183,7 +193,7 @@ def _add_tasks(tasks, descs):
     nid = max([t["id"] for t in tasks], default=0)
     for d in descs:
         d = d.strip()
-        if d and d.lower() not in have and len(tasks) < MAX_TASKS:
+        if d and d.lower() not in have and len(tasks) < _config().max_tasks:
             nid += 1
             tasks.append({"id": nid, "desc": d, "status": "pending", "result": ""})
             have.add(d.lower())
@@ -362,8 +372,9 @@ def _sample_feedback(res):
 
 # --- public entry point ----------------------------------------------------
 
-def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
+def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, ws_root=None):
     log = log or (lambda *a, **k: None)
+    cfg = _config()
     rs = _roles()
     bootstrap = rs.ordered("bootstrap")
     managers = rs.ordered("manage")
@@ -372,15 +383,16 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
     if not (bootstrap and managers and loop_workers and finalizers):
         raise ValueError("roles.json needs a role in each of bootstrap, manage, loop, finalize")
 
-    ws = os.path.join(WS_ROOT, _slug(problem_text))
+    ws = os.path.join(ws_root or cfg.workspace, _slug(problem_text))
     os.makedirs(ws, exist_ok=True)
     for f in ("task.md", "notes.md", "transcript.jsonl", "plan.md",
               "solution.py", "answer.md", "tasks.json"):
         _write(ws, f, "")
     _write(ws, "task.md", problem_text)
-    _record(ws, {"_meta": True, "t": time.time(), "model": MODEL,
-                 "kind": spec["kind"], "max_iters": MAX_ITERS, "problem": problem_text,
-                 "roles_path": str(rs.path), "roles": [r["id"] for r in rs.all]})
+    _record(ws, {"_meta": True, "t": time.time(), "model": cfg.model,
+                 "kind": spec["kind"], "max_iters": cfg.max_iters, "problem": problem_text,
+                 "config_path": str(cfg.path), "roles_path": str(rs.path),
+                 "roles": [r["id"] for r in rs.all]})
 
     tasks, proposals = [], []
     for role in bootstrap:
@@ -398,7 +410,7 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
     _save_tasks(ws, tasks)
 
     iters, prev_desc = 0, None
-    while status == "continue" and next_desc and iters < MAX_ITERS:
+    while status == "continue" and next_desc and iters < cfg.max_iters:
         if prev_desc is not None and next_desc.strip().lower() == prev_desc.strip().lower():
             log(f"    [primary] reissued the same task; no progress, stopping after {iters} iters")
             break
@@ -459,14 +471,16 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None):
     return _read(ws, "answer.md")
 
 
-def single_solve(problem_text, spec, log=None, status_out=None, tests=None):
+def single_solve(problem_text, spec, log=None, status_out=None, tests=None, ws_root=None):
     log = log or (lambda *a, **k: None)
-    ws = os.path.join(WS_ROOT, _slug(problem_text))
+    cfg = _config()
+    ws = os.path.join(ws_root or cfg.workspace, _slug(problem_text))
     os.makedirs(ws, exist_ok=True)
     _write(ws, "task.md", problem_text)
     _write(ws, "transcript.jsonl", "")
-    _record(ws, {"_meta": True, "t": time.time(), "model": MODEL,
-                 "kind": spec["kind"], "engine": "single", "problem": problem_text})
+    _record(ws, {"_meta": True, "t": time.time(), "model": cfg.model,
+                 "kind": spec["kind"], "engine": "single", "problem": problem_text,
+                 "config_path": str(cfg.path)})
     meta = {}
     answer = _chat(ws, "single", [
         {"role": "system", "content": spec["solver_system"]},

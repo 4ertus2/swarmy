@@ -2,7 +2,6 @@
 """Run the local GVS5H-derived multi-agent loop in a fresh timestamped directory."""
 import argparse
 import json
-import os
 import sys
 import time
 import urllib.request
@@ -18,12 +17,14 @@ import make_chat  # noqa: E402
 from spec import CODE_SPEC  # noqa: E402
 
 
-def install_chat(chat, roles_path=None):
-    """Inject chat and load the declarative roles into the local loop."""
+def install_chat(chat, config_path=None, roles_path=None, model_label=None):
+    """Inject chat, load config/roles, and apply CLI overrides."""
     import multiagent
     multiagent.chat = chat
-    multiagent.configure_roles(roles_path or ROOT / "roles.json")
-    return multiagent
+    cfg = multiagent.configure(config_path, roles_path)
+    if model_label is not None:
+        cfg.model = model_label
+    return multiagent, cfg
 
 
 def wait_ready(base_url, timeout=180):
@@ -47,25 +48,22 @@ def main():
                     default=make_chat.DEFAULT_URL, help="llama.cpp server base URL")
     ap.add_argument("--max-tokens", type=int, default=4096, help="tokens per role call")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per role call")
-    ap.add_argument("--model-label", default=os.environ.get("MULTIAGENT_MODEL", "local-llama.cpp"),
-                    help="label exported as MULTIAGENT_MODEL and recorded in result.json")
-    ap.add_argument("--roles", default=str(ROOT / "roles.json"),
-                    help="path to the roles JSON array")
+    ap.add_argument("--model-label", help="override multiagent.json model label")
+    ap.add_argument("--config", default=str(ROOT / "multiagent.json"),
+                    help="path to the multiagent JSON config")
+    ap.add_argument("--roles", help="override multiagent.json roles path")
     args = ap.parse_args()
 
-    os.environ.setdefault("MULTIAGENT_WS", str(RUN / "ws"))
-    os.environ.setdefault("MULTIAGENT_MAX_ITERS", "4")
-    os.environ.setdefault("MULTIAGENT_STRICT_FORMAT", "1")
-    os.environ["MULTIAGENT_MODEL"] = args.model_label
-
-    roles_path = Path(args.roles).resolve()
-    if not roles_path.exists():
+    config_path = Path(args.config).resolve()
+    if not config_path.exists():
+        raise SystemExit(f"config file not found: {config_path}")
+    roles_path = Path(args.roles).resolve() if args.roles else None
+    if roles_path and not roles_path.exists():
         raise SystemExit(f"roles file not found: {roles_path}")
-    os.environ.setdefault("MULTIAGENT_ROLES", str(roles_path))
 
     base_url = args.llm_url.rstrip("/")
     chat = make_chat.make_chat(base_url, args.max_tokens, args.timeout)
-    multiagent = install_chat(chat, roles_path)
+    multiagent, cfg = install_chat(chat, config_path, roles_path, args.model_label)
     task = Path(args.task).resolve()
     public = Path(args.public).resolve() if args.public else None
     private = Path(args.private).resolve() if args.private else None
@@ -73,8 +71,8 @@ def main():
         raise SystemExit(f"task file not found: {task}")
 
     RUN.mkdir(parents=True, exist_ok=True)
-    print(f"[solve] {RUN}  task={task}  llm={base_url}  model={args.model_label}  "
-          f"roles={roles_path}", flush=True)
+    print(f"[solve] {RUN}  task={task}  llm={base_url}  model={cfg.model}  "
+          f"config={cfg.path}  roles={cfg.roles}", flush=True)
     if not wait_ready(base_url):
         raise SystemExit("llama-server is not ready")
 
@@ -85,12 +83,13 @@ def main():
     status, t0 = {}, time.time()
     multiagent.multiagent_solve(task.read_text().strip(), CODE_SPEC,
                                 log=lambda m: print(f"[multi] {m}", flush=True),
-                                status_out=status, tests=tests)
+                                status_out=status, tests=tests, ws_root=RUN / "ws")
 
     rec = {
         "run_dir": str(RUN), "task": str(task),
-        "model": args.model_label,
-        "roles": str(roles_path),
+        "model": cfg.model,
+        "config": str(cfg.path),
+        "roles": str(cfg.roles),
         "llm_url": base_url, "max_tokens": args.max_tokens, "timeout": args.timeout,
         "public": str(public) if public else None,
         "private": str(private) if private else None,
