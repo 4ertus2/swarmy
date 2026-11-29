@@ -1,0 +1,8 @@
+{
+  "model": "local-llama.cpp",
+  "max_iters": 4,
+  "strict_format": true,
+  "max_tasks": 12,
+  "workspace": "run/ws",
+  "roles": "roles.json"
+}
