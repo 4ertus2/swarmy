@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+
+# Generated runs: logs, status, results, and multiagent workspaces
+run/
+run-*/
+*.log
