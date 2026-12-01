@@ -12,7 +12,7 @@ from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).with_name("roles.json")
 STAGES = ("bootstrap", "manage", "loop", "helper", "finalize")
-BEHAVIORS = ("plan", "ideate", "manage", "implement", "summarize_cutoff")
+BEHAVIORS = ("plan", "ideate", "manage", "implement", "summarize_cutoff", "summarize_context")
 _PLACEHOLDER = re.compile(r"{{([A-Za-z_]+)}}")
 
 

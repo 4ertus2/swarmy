@@ -97,6 +97,8 @@ def main():
         "calls": status.get("n_calls"),
         "finish_reason": status.get("finish_reason"),
         "truncated_calls": status.get("truncated_calls"),
+        "truncated_roles": status.get("truncated_roles"),
+        "compacted_handoffs": status.get("compacted_handoffs"),
         "infra_exhausted": bool(status.get("infra_fail")),
         "ws": status["ws"],
     }

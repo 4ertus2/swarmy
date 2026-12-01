@@ -23,6 +23,11 @@ ROLES = None
 DEFAULT_CONFIG_PATH = agent_config.DEFAULT_PATH
 DEFAULT_ROLES_PATH = role_config.DEFAULT_PATH
 
+# Reset at the start of every solve(); surfaced in status/result metadata so a
+# crop regression is visible without reading transcripts by hand.
+HANDOFF = {"compacted": 0, "truncated_roles": 0}
+HANDOFF_CACHE = {}
+
 
 def configure(config_path=None, roles_path=None):
     """Load runtime config plus its roles; returns the config."""
@@ -123,6 +128,69 @@ def _strip_code(text):
     return re.sub(r"```.*?```", "[code omitted -- approach only]", text, flags=re.DOTALL).strip()
 
 
+def _complete_lines(text):
+    """Drop a final line from a token-limited reply: it may be a half-sentence."""
+    lines = (text or "").splitlines()
+    return "\n".join(lines[:-1]).strip() if lines else ""
+
+
+def _summarize_context(ws, text, purpose, limit=None):
+    """Deterministic fallback: compress an oversized artifact before another role sees it.
+
+    Only called when a handoff exceeds its budget, so the normal path pays no
+    extra model call. The helper returns a bounded, self-contained summary rather
+    than a head/tail excerpt with a literal omission marker.
+    """
+    limit = MAX_SUMMARY_CHARS if limit is None else limit
+    key = (hashlib.sha256((text or "").encode()).hexdigest(), purpose, limit)
+    if key in HANDOFF_CACHE:
+        return HANDOFF_CACHE[key]
+    role = _roles().first("summarize_context")
+    sysmsg = _role_system(role, {})
+    src = _strip_think(text) or text
+    if len(src) > MAX_SUMMARY_INPUT_CHARS:
+        lines = src.splitlines()
+        half = MAX_SUMMARY_INPUT_CHARS // 2
+        head = "\n".join(lines[:len(lines) // 2])[:half]
+        tail = "\n".join(lines[len(lines) // 2:])[-half:]
+        src = head + "\n" + tail
+    s = _chat(ws, role["id"], [
+        {"role": "system", "content": sysmsg},
+        {"role": "user", "content": f"PURPOSE: {purpose}\n\nTEXT TO COMPRESS:\n{src}"},
+    ], temperature=role["temperature"])
+    out = _strip_think(s).strip() or "(context could not be compressed)"
+    if len(out) > limit:
+        out = _complete_lines(out) or out
+    out = out[:limit]
+    HANDOFF["compacted"] += 1
+    HANDOFF_CACHE[key] = out
+    return out
+
+
+def _bounded_handoff(ws, text, limit, purpose, log=None):
+    """Return text for the next role, compressing only when it is over budget."""
+    txt = text or ""
+    if len(txt) <= limit:
+        return txt
+    if log:
+        log(f"    [handoff] compacting {purpose}: {len(txt)} chars -> <={limit}")
+    return _summarize_context(ws, txt, purpose)
+
+
+def _work_handoff(ws, cur, log=None):
+    """Keep current solution/answer intact unless it is genuinely oversized."""
+    txt = cur or ""
+    if len(txt) <= MAX_WORK_HANDOFF_CHARS:
+        return txt
+    stripped = "\n".join(line.rstrip() for line in txt.splitlines()
+                         if line.strip() and not line.lstrip().startswith("#"))
+    if len(stripped) <= MAX_WORK_HANDOFF_CHARS:
+        return stripped
+    if log:
+        log(f"    [handoff] current work too large to pass verbatim ({len(txt)} chars)")
+    return _summarize_context(ws, stripped, "current solution", MAX_SUMMARY_CHARS * 2)
+
+
 def _sections(text):
     out, cur, buf = {}, None, []
     for line in _strip_think(text).splitlines():
@@ -172,7 +240,12 @@ def _parse_tasks(text):
 
 ANS_RE = re.compile(r"ANSWER:\s*\S", re.I)
 MAX_ANSWER_CHARS = 20000
-MAX_PLAN_CHARS = 4000
+MAX_PLAN_CHARS = 8000
+MAX_NOTES_HANDOFF_CHARS = 10000
+MAX_WORK_HANDOFF_CHARS = 24000
+MAX_SUMMARY_CHARS = 600
+MAX_SUMMARY_INPUT_CHARS = 24000
+MAX_SUMMARY_DIGEST_CHARS = 900
 
 
 def _has_answer(ws, spec):
@@ -202,14 +275,28 @@ def _add_tasks(tasks, descs):
 def _primary_plan(problem, spec, ws, log, role=None):
     role = role or _role("primary_plan")
     sys = _role_system(role, spec)
+    wmeta = {}
     reply = _chat(ws, role["id"], [
         {"role": "system", "content": sys},
         {"role": "user", "content": problem},
-    ], temperature=role["temperature"])
+    ], temperature=role["temperature"], meta=wmeta)
     sec = _sections(reply)
-    _write(ws, "plan.md", (sec.get("PLAN") or reply.strip())[:MAX_PLAN_CHARS])
-    tasks = []
-    _add_tasks(tasks, _bullets(sec.get("TASKS", "")))
+    if wmeta.get("finish_reason") == "length":
+        # A half-written plan or task list is worse than no plan: later roles
+        # would treat a partial sentence as an instruction. Use a safe default.
+        HANDOFF["truncated_roles"] += 1
+        log("    [primary] plan hit token limit; using conservative default plan")
+        _write(ws, "plan.md", "Implement a complete solution from the problem statement, "
+                             "then test it on the public samples.")
+        tasks = []
+    else:
+        plan = _bounded_handoff(ws, sec.get("PLAN") or reply.strip(),
+                                MAX_PLAN_CHARS, "initial plan", log)
+        _write(ws, "plan.md", plan)
+        tasks = []
+        _add_tasks(tasks, _bullets(sec.get("TASKS", "")))
+    if not tasks:
+        _add_tasks(tasks, ["Implement the most promising complete approach and test it."])
     log(f"    [primary] plan + {len(tasks)} initial tasks")
     return tasks
 
@@ -217,14 +304,30 @@ def _primary_plan(problem, spec, ws, log, role=None):
 def _ideation_worker(problem, spec, ws, log, role=None):
     role = role or _role("ideation")
     sys = _role_system(role, spec)
+    wmeta = {}
     reply = _chat(ws, role["id"], [
         {"role": "system", "content": sys},
-        {"role": "user", "content": f"PROBLEM:\n{problem}\n\nPLAN:\n{_read(ws, 'plan.md')}"},
-    ], temperature=role["temperature"])
+        {"role": "user", "content": (
+            f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
+            f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), MAX_PLAN_CHARS, 'plan', log)}"
+        )},
+    ], temperature=role["temperature"], meta=wmeta)
     sec = _sections(reply)
-    _append(ws, "notes.md",
-            f"\n## {role['id']}\n{_strip_code(sec.get('NOTES') or reply.strip())[:MAX_PLAN_CHARS * 2]}\n")
-    proposals = [_strip_code(p) for p in _bullets(sec.get("NEXT", ""))]
+    notes = sec.get("NOTES") or reply.strip()
+    proposals = []
+    if wmeta.get("finish_reason") == "length":
+        HANDOFF["truncated_roles"] += 1
+        notes = _complete_lines(notes)
+        log("    [worker:ideate] hit token limit; keeping complete lines only")
+    else:
+        proposals = [_strip_code(p) for p in _bullets(sec.get("NEXT", ""))]
+    if not notes:
+        notes = "Ideation was cut off; start with a direct implementation from the plan."
+    if not proposals:
+        proposals = ["Implement the simplest complete approach from the plan and test it."]
+    notes = _bounded_handoff(ws, _strip_code(notes), MAX_PLAN_CHARS * 2,
+                             "ideation notes", log)
+    _append(ws, "notes.md", f"\n## {role['id']}\n{notes}\n")
     log(f"    [worker:ideate] proposed {len(proposals)} approaches")
     return proposals
 
@@ -232,21 +335,32 @@ def _ideation_worker(problem, spec, ws, log, role=None):
 def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role=None):
     role = role or _role("primary_manage")
     kind = spec["kind"]
-    cur = _read(ws, "solution.py" if kind == "code" else "answer.md").strip()
+    cur = _work_handoff(ws, _read(ws, "solution.py" if kind == "code" else "answer.md").strip(), log)
+    notes = _bounded_handoff(ws, _read(ws, "notes.md"), MAX_NOTES_HANDOFF_CHARS,
+                             "team notes", log)
     task_lines = "\n".join(
         f"- [{'done' if t['status'] == 'done' else 'todo'}] {t['desc']}" for t in tasks
     ) or "(none)"
     prop_lines = "\n".join(f"- {p}" for p in proposals) or "(none)"
     sys = _role_system(role, spec)
+    wmeta = {}
     reply = _chat(ws, role["id"], [
         {"role": "system", "content": sys},
         {"role": "user", "content": (
-            f"PROBLEM:\n{problem}\n\nCURRENT {'SOLUTION' if kind == 'code' else 'ANSWER'}:\n"
-            f"{cur or '(none yet)'}\n\nNOTES:\n{_read(ws, 'notes.md')}\n\n"
+            f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
+            f"CURRENT {'SOLUTION' if kind == 'code' else 'ANSWER'}:\n"
+            f"{cur or '(none yet)'}\n\nNOTES:\n{notes}\n\n"
             f"CURRENT TASK LIST:\n{task_lines}\n\nLATEST WORKER RESULT: {last_summary}\n\n"
             f"PROPOSED NEW STEPS:\n{prop_lines}"
         )},
-    ], temperature=role["temperature"])
+    ], temperature=role["temperature"], meta=wmeta)
+    if wmeta.get("finish_reason") == "length":
+        # Never parse a half-written task list or a partial status line.
+        HANDOFF["truncated_roles"] += 1
+        log("    [primary-manage] hit token limit; keeping the existing task list")
+        todo = [t for t in tasks if t["status"] != "done"]
+        nxt = todo[0]["desc"] if todo else "Implement and test the full solution."
+        return "continue", nxt, tasks
     sec = _sections(reply)
     curated = _parse_tasks(sec.get("TASKS", "")) or tasks
     status = "done" if sec.get("STATUS", "").strip().lower().startswith("done") else "continue"
@@ -266,19 +380,27 @@ def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role
 def _summarize_cutoff(ws, reply, task_desc):
     role = _roles().first("summarize_cutoff")
     txt = _strip_think(reply) or reply
-    snippet = txt if len(txt) <= 9000 else txt[:3500] + "\n...[middle omitted]...\n" + txt[-5500:]
+    # At 16k ctx / <=4k output the whole partial reply fits. No head/tail
+    # excerpt is sent, so the summarizer never receives a broken instruction.
+    src = (txt if len(txt) <= MAX_SUMMARY_INPUT_CHARS
+           else _summarize_context(ws, txt, "cut-off attempt"))
     sysmsg = _role_system(role, {})
     s = _chat(ws, role["id"], [
         {"role": "system", "content": sysmsg},
-        {"role": "user", "content": f"TASK: {task_desc}\n\nCUT-OFF ATTEMPT:\n{snippet}"},
+        {"role": "user", "content": (
+            f"TASK: {task_desc}\n\nCUT-OFF ATTEMPT (COMPLETE TEXT RECEIVED):\n{src}"
+        )},
     ], temperature=role["temperature"])
-    return _strip_think(s).strip() or "(the cut-off attempt could not be summarized)"
+    out = _strip_think(s).strip() or "(the cut-off attempt could not be summarized)"
+    if len(out) > MAX_SUMMARY_DIGEST_CHARS:
+        out = _complete_lines(out) or out
+    return out[:MAX_SUMMARY_DIGEST_CHARS]
 
 
 def _worker(problem, spec, ws, task, log, role=None, finalize=False):
     role = role or _role("finalize" if finalize else "worker")
     kind = spec["kind"]
-    cur = _read(ws, "solution.py" if kind == "code" else "answer.md")
+    cur = _work_handoff(ws, _read(ws, "solution.py" if kind == "code" else "answer.md"), log)
     goal = (
         "Produce the DEFINITIVE final solution now, using all notes and current work."
         if finalize else f"Complete this task: {task['desc']}"
@@ -289,12 +411,15 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False):
     reply = _chat(ws, call_id, [
         {"role": "system", "content": sys},
         {"role": "user", "content": (
-            f"PROBLEM:\n{problem}\n\nPLAN:\n{_read(ws, 'plan.md')}\n\n"
-            f"NOTES:\n{_read(ws, 'notes.md')}\n\nCURRENT WORK:\n{cur or '(none yet)'}\n\n"
-            f"YOUR TASK: {goal}"
+            f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
+            f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), MAX_PLAN_CHARS, 'plan', log)}\n\n"
+            f"NOTES:\n{_bounded_handoff(ws, _read(ws, 'notes.md'), MAX_NOTES_HANDOFF_CHARS, 'team notes', log)}\n\n"
+            f"CURRENT WORK:\n{cur or '(none yet)'}\n\n"
+            f"YOUR TASK: {_bounded_handoff(ws, goal, MAX_SUMMARY_DIGEST_CHARS, 'worker task', log)}"
         )},
     ], temperature=role["temperature"], meta=wmeta)
     sec = _sections(reply)
+    truncated = wmeta.get("finish_reason") == "length"
     wrote = False
     if kind == "code":
         code = _extract_py(sec.get("CODE", "")) or _extract_py(reply)
@@ -308,20 +433,26 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False):
         if ans and (ANS_RE.search(ans) or not _read(ws, "answer.md").strip()):
             _write(ws, "answer.md", ans)
             wrote = True
-    if sec.get("NOTES"):
-        if wmeta.get("finish_reason") != "length":
-            _write(ws, "notes.md", sec["NOTES"].strip()[:MAX_PLAN_CHARS * 2] + "\n")
-    nexts = [b for b in _bullets(sec.get("NEXT", "")) if b.lower() != "none"]
+    if sec.get("NOTES") and not truncated:
+        notes = _bounded_handoff(ws, sec["NOTES"].strip(), MAX_PLAN_CHARS * 2,
+                                 "worker notes", log)
+        _write(ws, "notes.md", notes + "\n")
+    nexts = [b for b in _bullets(sec.get("NEXT", "")) if b.lower() != "none"] if not truncated else []
     status = sec.get("STATUS", "continue").strip().lower()
-    if wmeta.get("finish_reason") == "length" and not finalize:
+    if truncated and not finalize:
+        HANDOFF["truncated_roles"] += 1
         digest = _summarize_cutoff(ws, reply, task["desc"])
         summary = (f"worker EXCEEDED THE TOKEN LIMIT and was cut off before finishing task: "
-                   f"{task['desc'][:80]}. No complete solution was produced -- the approach was "
+                   f"{task['desc']}. No complete solution was produced -- the approach was "
                    f"too long to finish in one call, so prefer a simpler or different approach "
-                   f"next. Summary of its partial thinking: {digest[:500]}")
-        log(f"    [worker] task {task['id']} -> CUT OFF at token limit; summarized thinking, told manager")
+                   f"next. Summary of its partial thinking: {digest}")
+        log(f"    [worker] task {task['id']} -> CUT OFF at token limit; summarized full partial reply")
         return "continue", nexts, summary, wrote
-    summary = f"worker reported '{status}' on: {task['desc'][:80]}. " + (sec.get("NOTES", "")[:200])
+    note_bits = _bullets(sec.get("NOTES", ""))[:2]
+    digest = " ".join(note_bits)
+    if len(digest) > MAX_SUMMARY_DIGEST_CHARS:
+        digest = _summarize_context(ws, digest, "worker notes")
+    summary = f"worker reported '{status}' on: {task['desc']}. {digest}"
     log(f"    [worker] task {task['id']} -> {status}, +{len(nexts)} next steps")
     return status, nexts, summary, wrote
 
@@ -376,6 +507,8 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
     log = log or (lambda *a, **k: None)
     cfg = _config()
     rs = _roles()
+    HANDOFF.update(compacted=0, truncated_roles=0)
+    HANDOFF_CACHE.clear()
     bootstrap = rs.ordered("bootstrap")
     managers = rs.ordered("manage")
     loop_workers = rs.ordered("loop")
@@ -426,7 +559,8 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
                     nexts.append(n)
             summaries.append(summary)
             wrote = wrote or did_write
-        summary = "\n".join(summaries)
+        summary = _bounded_handoff(ws, "\n".join(summaries),
+                                   MAX_SUMMARY_DIGEST_CHARS * 2, "worker results", log)
         res = None
         if spec["kind"] == "code" and tests and wrote:
             res = _run_samples(ws, tests)
@@ -459,6 +593,8 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
                 recs.append(r)
         status_out["finish_reason"] = recs[-1].get("finish_reason") if recs else None
         status_out["truncated_calls"] = sum(1 for r in recs if r.get("finish_reason") == "length")
+        status_out["truncated_roles"] = HANDOFF["truncated_roles"]
+        status_out["compacted_handoffs"] = HANDOFF["compacted"]
         status_out["n_calls"] = len(recs)
         final_empty = (not _read(ws, "solution.py").strip() if spec["kind"] == "code"
                        else not ANS_RE.search(_read(ws, "answer.md")))

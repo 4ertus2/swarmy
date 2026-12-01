@@ -76,13 +76,13 @@ Array order is execution order within each `stage`:
 | `bootstrap` | before the first manager call, in array order |
 | `manage` | after each worker batch, in array order |
 | `loop` | each iteration, in array order, on the manager-selected task |
-| `helper` | called by id from Python (`cutoff_summary`) |
+| `helper` | called by id from Python (`cutoff_summary`, `context_summary`) |
 | `finalize` | at the end, in array order |
 
 Each role declares `id`, `stage`, `behavior`, `temperature`, `system`, and
 `sections`; optional fields are `strict`, `transcript`, `extends`, and `enabled`.
 `behavior` selects one of the Python handlers: `plan`, `ideate`, `manage`,
-`implement`, `summarize_cutoff`. Adding or reordering worker entries therefore
+`implement`, `summarize_cutoff`, `summarize_context`. Adding or reordering worker entries therefore
 changes the run without changing Python, as long as their behavior is known.
 `system` may use `{{domain}}`, `{{solver_system}}`, `{{sections}}`, and
 `{{strict_rule}}`; `sections` may be a list or a `code`/`math` map. The shipped
