@@ -88,8 +88,10 @@ long as their behavior is known. `system` and section bodies may use
 `{{domain}}`, `{{solver_system}}`, `{{sections}}`, `{{strict_rule}}`, plus any
 numeric placeholder declared in the role's `limits` object (for example
 `{{plan_chars}}`). Limits are positive integers, and `sections` may be a list or
-a `code`/`math` map. The shipped array reproduces the original role sequence
-exactly. Use `--roles` to select a different array for experiments.
+a `code`/`math` map. Prompt text treats limits as soft targets rather than hard
+requirements, so a role can exceed them when that preserves necessary detail.
+The shipped array reproduces the original role sequence exactly. Use `--roles`
+to select a different array for experiments.
 
 Grading runs only when `--private` points to an existing JSONL file. Without
 `--public`, in-loop sample feedback and public grading are disabled.
