@@ -80,14 +80,16 @@ Array order is execution order within each `stage`:
 | `finalize` | at the end, in array order |
 
 Each role declares `id`, `stage`, `behavior`, `temperature`, `system`, and
-`sections`; optional fields are `strict`, `transcript`, `extends`, and `enabled`.
-`behavior` selects one of the Python handlers: `plan`, `ideate`, `manage`,
-`implement`, `summarize_cutoff`, `summarize_context`. Adding or reordering worker entries therefore
-changes the run without changing Python, as long as their behavior is known.
-`system` may use `{{domain}}`, `{{solver_system}}`, `{{sections}}`, and
-`{{strict_rule}}`; `sections` may be a list or a `code`/`math` map. The shipped
-array reproduces the original role sequence exactly. Use `--roles` to select a
-different array for experiments.
+`sections`; optional fields are `strict`, `limits`, `transcript`, `extends`, and
+`enabled`. `behavior` selects one of the Python handlers: `plan`, `ideate`,
+`manage`, `implement`, `summarize_cutoff`, `summarize_context`. Adding or
+reordering worker entries therefore changes the run without changing Python, as
+long as their behavior is known. `system` and section bodies may use
+`{{domain}}`, `{{solver_system}}`, `{{sections}}`, `{{strict_rule}}`, plus any
+numeric placeholder declared in the role's `limits` object (for example
+`{{plan_chars}}`). Limits are positive integers, and `sections` may be a list or
+a `code`/`math` map. The shipped array reproduces the original role sequence
+exactly. Use `--roles` to select a different array for experiments.
 
 Grading runs only when `--private` points to an existing JSONL file. Without
 `--public`, in-loop sample feedback and public grading are disabled.
