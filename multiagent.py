@@ -141,7 +141,7 @@ def _summarize_context(ws, text, purpose, limit=None):
     extra model call. The helper returns a bounded, self-contained summary rather
     than a head/tail excerpt with a literal omission marker.
     """
-    limit = MAX_SUMMARY_CHARS if limit is None else limit
+    limit = _summary_budget() if limit is None else limit
     key = (hashlib.sha256((text or "").encode()).hexdigest(), purpose, limit)
     if key in HANDOFF_CACHE:
         return HANDOFF_CACHE[key]
@@ -168,13 +168,21 @@ def _summarize_context(ws, text, purpose, limit=None):
 
 
 def _bounded_handoff(ws, text, limit, purpose, log=None):
-    """Return text for the next role, compressing only when it is over budget."""
+    """Return text for the next role, compressing only when it is over budget.
+
+    The summary is bounded by the same ``limit`` that triggered it; using the
+    (much smaller) summarizer output limit here would silently crop a handoff
+    that was only slightly over budget.
+    """
     txt = text or ""
     if len(txt) <= limit:
         return txt
     if log:
         log(f"    [handoff] compacting {purpose}: {len(txt)} chars -> <={limit}")
-    return _summarize_context(ws, txt, purpose)
+    out = _summarize_context(ws, txt, purpose, limit)
+    if log:
+        log(f"    [handoff] {purpose}: now {len(out)} chars")
+    return out
 
 
 def _work_handoff(ws, cur, log=None):
@@ -188,7 +196,7 @@ def _work_handoff(ws, cur, log=None):
         return stripped
     if log:
         log(f"    [handoff] current work too large to pass verbatim ({len(txt)} chars)")
-    return _summarize_context(ws, stripped, "current solution", MAX_SUMMARY_CHARS * 2)
+    return _summarize_context(ws, stripped, "current solution", _summary_budget() * 2)
 
 
 def _sections(text):
@@ -239,13 +247,70 @@ def _parse_tasks(text):
 
 
 ANS_RE = re.compile(r"ANSWER:\s*\S", re.I)
+# Safety ceilings and fallback budgets for artifacts that are not summarized.
 MAX_ANSWER_CHARS = 20000
-MAX_PLAN_CHARS = 8000
-MAX_NOTES_HANDOFF_CHARS = 10000
 MAX_WORK_HANDOFF_CHARS = 24000
-MAX_SUMMARY_CHARS = 600
 MAX_SUMMARY_INPUT_CHARS = 24000
 MAX_SUMMARY_DIGEST_CHARS = 900
+
+# Prompt limits are soft targets; a role may legitimately overrun them to keep
+# detail. Handoffs use a headroom multiplier so the budget controls compaction
+# without throwing away work that is merely a little longer than requested.
+HANDOFF_HEADROOM = 3
+# Fallbacks for roles that do not declare the matching limit.
+MAX_PLAN_CHARS = 8000
+MAX_NOTES_HANDOFF_CHARS = 10000
+MAX_SUMMARY_CHARS = 600
+
+
+def _role_target(role_id, key, default):
+    """Read a positive-integer soft limit from a role, or return ``default``."""
+    try:
+        role = _roles().get(role_id)
+    except ValueError:
+        return default
+    value = (role.get("limits") or {}).get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return default
+
+
+def _plan_budget(role=None):
+    """Handoff budget for plan.md, driven by the role that writes the plan."""
+    if role is None:
+        try:
+            role = _roles().first("plan")
+        except ValueError:
+            role = None
+    role_id = (role or {}).get("id", "primary_plan")
+    return _role_target(role_id, "plan_chars", MAX_PLAN_CHARS) * HANDOFF_HEADROOM
+
+
+def _notes_budget(role_id):
+    """Budget for one role's rewritten notes section."""
+    return _role_target(role_id, "notes_chars", MAX_NOTES_HANDOFF_CHARS) * HANDOFF_HEADROOM
+
+
+def _team_notes_budget():
+    """Budget for the shared notes.md, sized to its largest writer."""
+    budgets = [_notes_budget(r["id"]) for r in _roles().all
+               if r.get("behavior") in ("ideate", "implement") and r.get("enabled", True)]
+    return max(budgets, default=MAX_NOTES_HANDOFF_CHARS)
+
+
+def _summary_budget(role_id=None):
+    """Output budget for a summarizer role; summaries are already compact."""
+    if role_id is None:
+        try:
+            role_id = _roles().first("summarize_context")["id"]
+        except ValueError:
+            role_id = "context_summary"
+    return _role_target(role_id, "summary_chars", MAX_SUMMARY_CHARS)
+
+
+def _answer_budget(role):
+    """Maximum whole-reply fallback accepted as a math answer."""
+    return _role_target(role["id"], "reply_chars", MAX_ANSWER_CHARS)
 
 
 def _has_answer(ws, spec):
@@ -291,7 +356,7 @@ def _primary_plan(problem, spec, ws, log, role=None):
         tasks = []
     else:
         plan = _bounded_handoff(ws, sec.get("PLAN") or reply.strip(),
-                                MAX_PLAN_CHARS, "initial plan", log)
+                                _plan_budget(role), "initial plan", log)
         _write(ws, "plan.md", plan)
         tasks = []
         _add_tasks(tasks, _bullets(sec.get("TASKS", "")))
@@ -309,7 +374,7 @@ def _ideation_worker(problem, spec, ws, log, role=None):
         {"role": "system", "content": sys},
         {"role": "user", "content": (
             f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
-            f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), MAX_PLAN_CHARS, 'plan', log)}"
+            f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), _plan_budget(), 'plan', log)}"
         )},
     ], temperature=role["temperature"], meta=wmeta)
     sec = _sections(reply)
@@ -325,7 +390,7 @@ def _ideation_worker(problem, spec, ws, log, role=None):
         notes = "Ideation was cut off; start with a direct implementation from the plan."
     if not proposals:
         proposals = ["Implement the simplest complete approach from the plan and test it."]
-    notes = _bounded_handoff(ws, _strip_code(notes), MAX_PLAN_CHARS * 2,
+    notes = _bounded_handoff(ws, _strip_code(notes), _notes_budget(role["id"]),
                              "ideation notes", log)
     _append(ws, "notes.md", f"\n## {role['id']}\n{notes}\n")
     log(f"    [worker:ideate] proposed {len(proposals)} approaches")
@@ -336,7 +401,7 @@ def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role
     role = role or _role("primary_manage")
     kind = spec["kind"]
     cur = _work_handoff(ws, _read(ws, "solution.py" if kind == "code" else "answer.md").strip(), log)
-    notes = _bounded_handoff(ws, _read(ws, "notes.md"), MAX_NOTES_HANDOFF_CHARS,
+    notes = _bounded_handoff(ws, _read(ws, "notes.md"), _team_notes_budget(),
                              "team notes", log)
     task_lines = "\n".join(
         f"- [{'done' if t['status'] == 'done' else 'todo'}] {t['desc']}" for t in tasks
@@ -392,9 +457,10 @@ def _summarize_cutoff(ws, reply, task_desc):
         )},
     ], temperature=role["temperature"])
     out = _strip_think(s).strip() or "(the cut-off attempt could not be summarized)"
-    if len(out) > MAX_SUMMARY_DIGEST_CHARS:
+    limit = _summary_budget(role["id"])
+    if len(out) > limit:
         out = _complete_lines(out) or out
-    return out[:MAX_SUMMARY_DIGEST_CHARS]
+    return out[:limit]
 
 
 def _worker(problem, spec, ws, task, log, role=None, finalize=False):
@@ -412,8 +478,8 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False):
         {"role": "system", "content": sys},
         {"role": "user", "content": (
             f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
-            f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), MAX_PLAN_CHARS, 'plan', log)}\n\n"
-            f"NOTES:\n{_bounded_handoff(ws, _read(ws, 'notes.md'), MAX_NOTES_HANDOFF_CHARS, 'team notes', log)}\n\n"
+            f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), _plan_budget(), 'plan', log)}\n\n"
+            f"NOTES:\n{_bounded_handoff(ws, _read(ws, 'notes.md'), _team_notes_budget(), 'team notes', log)}\n\n"
             f"CURRENT WORK:\n{cur or '(none yet)'}\n\n"
             f"YOUR TASK: {_bounded_handoff(ws, goal, MAX_SUMMARY_DIGEST_CHARS, 'worker task', log)}"
         )},
@@ -428,13 +494,13 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False):
             wrote = True
     else:
         ans = sec.get("ANSWER", "").strip()
-        if not ans and ANS_RE.search(reply) and len(reply) < MAX_ANSWER_CHARS:
+        if not ans and ANS_RE.search(reply) and len(reply) < _answer_budget(role):
             ans = _strip_think(reply).strip()
         if ans and (ANS_RE.search(ans) or not _read(ws, "answer.md").strip()):
             _write(ws, "answer.md", ans)
             wrote = True
     if sec.get("NOTES") and not truncated:
-        notes = _bounded_handoff(ws, sec["NOTES"].strip(), MAX_PLAN_CHARS * 2,
+        notes = _bounded_handoff(ws, sec["NOTES"].strip(), _notes_budget(role["id"]),
                                  "worker notes", log)
         _write(ws, "notes.md", notes + "\n")
     nexts = [b for b in _bullets(sec.get("NEXT", "")) if b.lower() != "none"] if not truncated else []
@@ -525,7 +591,13 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
     _record(ws, {"_meta": True, "t": time.time(), "model": cfg.model,
                  "kind": spec["kind"], "max_iters": cfg.max_iters, "problem": problem_text,
                  "config_path": str(cfg.path), "roles_path": str(rs.path),
-                 "roles": [r["id"] for r in rs.all]})
+                 "roles": [r["id"] for r in rs.all],
+                 "handoff_budgets": {
+                     "plan": _plan_budget(),
+                     "notes": _team_notes_budget(),
+                     "summary": _summary_budget(),
+                     "work": MAX_WORK_HANDOFF_CHARS,
+                 }})
 
     tasks, proposals = [], []
     for role in bootstrap:
@@ -595,6 +667,12 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
         status_out["truncated_calls"] = sum(1 for r in recs if r.get("finish_reason") == "length")
         status_out["truncated_roles"] = HANDOFF["truncated_roles"]
         status_out["compacted_handoffs"] = HANDOFF["compacted"]
+        status_out["handoff_budgets"] = {
+            "plan": _plan_budget(),
+            "notes": _team_notes_budget(),
+            "summary": _summary_budget(),
+            "work": MAX_WORK_HANDOFF_CHARS,
+        }
         status_out["n_calls"] = len(recs)
         final_empty = (not _read(ws, "solution.py").strip() if spec["kind"] == "code"
                        else not ANS_RE.search(_read(ws, "answer.md")))

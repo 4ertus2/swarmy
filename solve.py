@@ -99,6 +99,7 @@ def main():
         "truncated_calls": status.get("truncated_calls"),
         "truncated_roles": status.get("truncated_roles"),
         "compacted_handoffs": status.get("compacted_handoffs"),
+        "handoff_budgets": status.get("handoff_budgets"),
         "infra_exhausted": bool(status.get("infra_fail")),
         "ws": status["ws"],
     }

@@ -88,10 +88,23 @@ long as their behavior is known. `system` and section bodies may use
 `{{domain}}`, `{{solver_system}}`, `{{sections}}`, `{{strict_rule}}`, plus any
 numeric placeholder declared in the role's `limits` object (for example
 `{{plan_chars}}`). Limits are positive integers, and `sections` may be a list or
-a `code`/`math` map. Prompt text treats limits as soft targets rather than hard
-requirements, so a role can exceed them when that preserves necessary detail.
+a `code`/`math` map.
+
+Prompt text treats limits as soft targets rather than hard requirements, so a role
+can exceed them when that preserves necessary detail. The same values also size the
+handoff budgets: `plan_chars` bounds `plan.md`, `notes_chars` bounds `notes.md`, and
+`summary_chars` bounds each summarizer's output. Handoff budgets multiply the
+plan/notes targets by `HANDOFF_HEADROOM` (3) so a role that runs slightly long is
+passed through intact, and an oversized artifact is summarized *to its own budget*
+instead of being silently cropped to the much smaller summary length. `reply_chars`
+bounds the whole-reply fallback accepted as a math answer; `next_chars` and
+`task_chars` are prompt-only guidance. Budgets only trigger on genuine overruns, so
+the normal path makes no extra model calls.
+
 The shipped array reproduces the original role sequence exactly. Use `--roles`
-to select a different array for experiments.
+to select a different array for experiments. `result.json` and the transcript meta
+record `handoff_budgets`, `compacted_handoffs`, and `truncated_roles` so a crop
+regression is visible without reading transcripts by hand.
 
 Grading runs only when `--private` points to an existing JSONL file. Without
 `--public`, in-loop sample feedback and public grading are disabled.
