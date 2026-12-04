@@ -49,10 +49,16 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=4096, help="tokens per role call")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per role call")
     ap.add_argument("--model-label", help="override multiagent.json model label")
+    ap.add_argument("--fn-name", help="call-based grader method for functional LCB tasks")
     ap.add_argument("--config", default=str(ROOT / "multiagent.json"),
                     help="path to the multiagent JSON config")
     ap.add_argument("--roles", help="override multiagent.json roles path")
+    ap.add_argument("--run-dir", help="explicit run directory (default: timestamped)")
     args = ap.parse_args()
+
+    global RUN
+    if args.run_dir:
+        RUN = Path(args.run_dir).resolve()
 
     config_path = Path(args.config).resolve()
     if not config_path.exists():
@@ -76,9 +82,12 @@ def main():
     if not wait_ready(base_url):
         raise SystemExit("llama-server is not ready")
 
-    tests = ([SimpleNamespace(testtype="stdin", **c)
-              for c in json.loads(public.read_text())]
-             if public and public.exists() else [])
+    tests = []
+    if public and public.exists():
+        for case in json.loads(public.read_text()):
+            case = dict(case)
+            case.setdefault("testtype", "stdin")
+            tests.append(SimpleNamespace(**case))
 
     status, t0 = {}, time.time()
     multiagent.multiagent_solve(task.read_text().strip(), CODE_SPEC,
@@ -91,6 +100,7 @@ def main():
         "config": str(cfg.path),
         "roles": str(cfg.roles),
         "llm_url": base_url, "max_tokens": args.max_tokens, "timeout": args.timeout,
+        "fn_name": args.fn_name,
         "public": str(public) if public else None,
         "private": str(private) if private else None,
         "wall_s": round(time.time() - t0, 1),
@@ -107,7 +117,8 @@ def main():
         import grade  # optional: only used when labelled tests exist
         graded = grade.grade(status["ws"] + "/solution.py",
                              "all" if public and public.exists() else "private",
-                             quiet=True, public_path=public, private_path=private)
+                             quiet=True, public_path=public, private_path=private,
+                             fn_name=args.fn_name)
         rec.update(passed=graded["passed"], total=graded["total"],
                    first_failures=graded["failures"][:5])
     else:
