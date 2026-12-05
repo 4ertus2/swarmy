@@ -92,7 +92,8 @@ def main():
     status, t0 = {}, time.time()
     multiagent.multiagent_solve(task.read_text().strip(), CODE_SPEC,
                                 log=lambda m: print(f"[multi] {m}", flush=True),
-                                status_out=status, tests=tests, ws_root=RUN / "ws")
+                                status_out=status, tests=tests, ws_root=RUN / "ws",
+                                fn_name=args.fn_name)
 
     rec = {
         "run_dir": str(RUN), "task": str(task),
@@ -109,6 +110,13 @@ def main():
         "truncated_calls": status.get("truncated_calls"),
         "truncated_roles": status.get("truncated_roles"),
         "compacted_handoffs": status.get("compacted_handoffs"),
+        "max_revisions": status.get("max_revisions"),
+        "status": status.get("status"),
+        "iters": status.get("iters"),
+        "revision_rounds": status.get("revision_rounds"),
+        "revision_needs_work": status.get("revision_needs_work"),
+        "revision_solved": status.get("revision_solved"),
+        "finalize_revisions": status.get("finalize_revisions"),
         "handoff_budgets": status.get("handoff_budgets"),
         "infra_exhausted": bool(status.get("infra_fail")),
         "ws": status["ws"],

@@ -88,16 +88,20 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
 
     def chat(model, messages, temperature=0.2, num_ctx=None, meta=None):
         limit = max_tokens
+        keep_context = bool((meta or {}).get("keep_context"))
         payload = {
             "model": "local-qwen",
             "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
             "temperature": temperature, "top_p": 0.9,
             "max_tokens": limit, "stream": False,
+            "cache_prompt": keep_context,
         }
         t0 = time.time()
         last_error = ""
         for attempt in range(1, ATTEMPTS + 1):
-            reset_context()
+            erased = None
+            if not keep_context:
+                erased = reset_context()
             box = {}
             th = threading.Thread(target=one_request, args=(payload, box), daemon=True)
             th.start()
@@ -124,10 +128,13 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
                                 "prompt_tokens": usage.get("prompt_tokens", tm.get("prompt_n")),
                                 "provider": "local-llama.cpp", "attempts": attempt,
                                 "server_tps": tm.get("predicted_per_second"),
+                                "keep_context": keep_context,
+                                "erased": erased,
                             })
                         log({"t": round(time.time() - t0, 2), "role": role(messages),
                              "attempt": attempt, "finish_reason": choice.get("finish_reason"),
-                             "completion_tokens": meta.get("completion_tokens") if meta else None})
+                             "completion_tokens": meta.get("completion_tokens") if meta else None,
+                             "keep_context": keep_context, "erased": erased})
                         return content
                 else:
                     code = box.get("code")

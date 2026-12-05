@@ -313,6 +313,11 @@ def _answer_budget(role):
     return _role_target(role["id"], "reply_chars", MAX_ANSWER_CHARS)
 
 
+def _issue_budget(role_id="worker"):
+    """Handoff budget for the worker's own issue report across revision rounds."""
+    return _role_target(role_id, "feedback_chars", 1200) * HANDOFF_HEADROOM
+
+
 def _has_answer(ws, spec):
     """True if the workspace already holds a usable final artifact."""
     if spec["kind"] == "code":
@@ -463,26 +468,72 @@ def _summarize_cutoff(ws, reply, task_desc):
     return out[:limit]
 
 
-def _worker(problem, spec, ws, task, log, role=None, finalize=False):
-    role = role or _role("finalize" if finalize else "worker")
-    kind = spec["kind"]
-    cur = _work_handoff(ws, _read(ws, "solution.py" if kind == "code" else "answer.md"), log)
+def _work_prefix(problem, spec, ws, task, log, finalize=False):
+    """Stable prompt prefix shared by every round of one work cycle.
+
+    The prefix stays byte-identical across rounds: llama.cpp reuses the KV cache
+    for a common prompt prefix, so only the volatile suffix (the current
+    solution and this round's feedback) is evaluated again. A previous round's
+    solution and issue list therefore expire from the prompt while the problem,
+    plan, notes and task remain cached.
+    """
     goal = (
         "Produce the DEFINITIVE final solution now, using all notes and current work."
         if finalize else f"Complete this task: {task['desc']}"
     )
+    return (
+        f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
+        f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), _plan_budget(), 'plan', log)}\n\n"
+        f"NOTES:\n{_bounded_handoff(ws, _read(ws, 'notes.md'), _team_notes_budget(), 'team notes', log)}\n\n"
+        f"YOUR TASK: {_bounded_handoff(ws, goal, MAX_SUMMARY_DIGEST_CHARS, 'worker task', log)}"
+    )
+
+
+def _worker(problem, spec, ws, task, log, role=None, finalize=False,
+            feedback=None, round_no=1, total_rounds=1, keep_context=False,
+            prefix=None):
+    """Write a solution when none exists, or review and improve the current one.
+
+    A single worker role does both jobs. With an empty workspace it writes a
+    fresh solution; once a solution exists it reviews that solution, reports
+    concrete defects in REVIEW, and outputs a complete improved version.
+
+    ``keep_context`` skips the slot erase and enables prompt-cache reuse. The
+    caller passes the same ``prefix`` for every round so only the volatile
+    suffix changes.
+    """
+    role = role or _role("finalize" if finalize else "worker")
+    kind = spec["kind"]
+    art = "solution.py" if kind == "code" else "answer.md"
+    if prefix is None:
+        prefix = _work_prefix(problem, spec, ws, task, log, finalize=finalize)
+    cur = _work_handoff(ws, _read(ws, art), log)
+    known = ""
+    if (feedback or "").strip():
+        known = (f"\n\nKNOWN ISSUES TO FIX (from the previous round; address every one, "
+                 f"then replace the current solution with a complete improved version):\n"
+                 f"{_bounded_handoff(ws, feedback, _issue_budget(role['id']), 'work issues', log)}")
+    if not cur.strip():
+        instruction = ("There is NO current solution. Write a complete fresh solution; "
+                       "do not merely describe an approach.")
+    else:
+        instruction = ("There IS an intermediate solution above. First review it for "
+                       "correctness and edge cases, then output a COMPLETE improved "
+                       "solution. Do not leave the current solution unchanged unless it is "
+                       "certainly correct.")
+    suffix = (
+        f"\n\nCURRENT WORK:\n{cur or '(none yet)'}\n\n"
+        f"REVISION ROUND {round_no}/{total_rounds}. {instruction} "
+        f"Put the concrete defects you found in REVIEW ('none' if the current work is "
+        f"correct). Return STATUS 'solved' only if the solution you output is complete and "
+        f"correct; otherwise return 'continue'." + known
+    )
     sys = _role_system(role, spec)
-    wmeta = {}
+    wmeta = {"keep_context": keep_context} if keep_context else {}
     call_id = role.get("transcript", role["id"]).format(task_id=task["id"])
     reply = _chat(ws, call_id, [
         {"role": "system", "content": sys},
-        {"role": "user", "content": (
-            f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
-            f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), _plan_budget(), 'plan', log)}\n\n"
-            f"NOTES:\n{_bounded_handoff(ws, _read(ws, 'notes.md'), _team_notes_budget(), 'team notes', log)}\n\n"
-            f"CURRENT WORK:\n{cur or '(none yet)'}\n\n"
-            f"YOUR TASK: {_bounded_handoff(ws, goal, MAX_SUMMARY_DIGEST_CHARS, 'worker task', log)}"
-        )},
+        {"role": "user", "content": prefix + suffix},
     ], temperature=role["temperature"], meta=wmeta)
     sec = _sections(reply)
     truncated = wmeta.get("finish_reason") == "length"
@@ -490,14 +541,14 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False):
     if kind == "code":
         code = _extract_py(sec.get("CODE", "")) or _extract_py(reply)
         if code:
-            _write(ws, "solution.py", code)
+            _write(ws, art, code)
             wrote = True
     else:
         ans = sec.get("ANSWER", "").strip()
         if not ans and ANS_RE.search(reply) and len(reply) < _answer_budget(role):
             ans = _strip_think(reply).strip()
-        if ans and (ANS_RE.search(ans) or not _read(ws, "answer.md").strip()):
-            _write(ws, "answer.md", ans)
+        if ans and (ANS_RE.search(ans) or not _read(ws, art).strip()):
+            _write(ws, art, ans)
             wrote = True
     if sec.get("NOTES") and not truncated:
         notes = _bounded_handoff(ws, sec["NOTES"].strip(), _notes_budget(role["id"]),
@@ -513,31 +564,36 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False):
                    f"too long to finish in one call, so prefer a simpler or different approach "
                    f"next. Summary of its partial thinking: {digest}")
         log(f"    [worker] task {task['id']} -> CUT OFF at token limit; summarized full partial reply")
-        return "continue", nexts, summary, wrote
+        return "continue", nexts, summary, wrote, False, digest
     note_bits = _bullets(sec.get("NOTES", ""))[:2]
     digest = " ".join(note_bits)
     if len(digest) > MAX_SUMMARY_DIGEST_CHARS:
         digest = _summarize_context(ws, digest, "worker notes")
+    review_bits = _bullets(sec.get("REVIEW", ""))[:3] or [_complete_lines(sec.get("REVIEW", ""))]
+    issues = " ".join(b for b in review_bits if b and b.lower() != "none").strip()
     summary = f"worker reported '{status}' on: {task['desc']}. {digest}"
-    log(f"    [worker] task {task['id']} -> {status}, +{len(nexts)} next steps")
-    return status, nexts, summary, wrote
+    log(f"    [worker] task {task['id']} round {round_no}/{total_rounds} -> {status}, "
+        f"+{len(nexts)} next steps")
+    return status, nexts, summary, wrote, status.startswith("solved"), issues
 
 
-# --- sample-test execution (feedback so the manager knows if the code actually works) -----
-
-def _run_samples(ws, tests):
+def _run_samples(ws, tests, fn_name=None):
     code = _read(ws, "solution.py")
+    if not code.strip():
+        return {"ran": False}
     stdin_tests = [t for t in (tests or [])
                    if "stdin" in str(getattr(t, "testtype", "")).lower()]
-    if not code.strip() or not stdin_tests:
+    functional_tests = [t for t in (tests or [])
+                        if "functional" in str(getattr(t, "testtype", "")).lower()]
+    if not stdin_tests and not (functional_tests and fn_name):
         return {"ran": False}
     sol = os.path.join(ws, "solution.py")
-    passed, fail = 0, None
+    passed, total, fail = 0, 0, None
     for t in stdin_tests:
         inp = getattr(t, "input", "") or ""
         exp = (getattr(t, "output", "") or "").strip()
+        total += 1
         try:
-
             r = subprocess.run([sys.executable, sol], input=inp, capture_output=True,
                                text=True, timeout=10)
             got = (r.stdout or "").strip()
@@ -551,7 +607,35 @@ def _run_samples(ws, tests):
             passed += 1
         elif fail is None:
             fail = {"input": inp[:600], "expected": exp[:400], "got": got[:400]}
-    return {"ran": True, "passed": passed, "total": len(stdin_tests), "fail": fail}
+    if functional_tests and fn_name:
+        # Only the public cases the caller supplied are visible here; private
+        # tests never reach _run_samples().
+        import grade
+        cases = [{"name": getattr(t, "name", "?"),
+                  "input": getattr(t, "input", "") or "",
+                  "output": getattr(t, "output", "") or ""} for t in functional_tests]
+        by_name = {c["name"]: c for c in cases}
+        try:
+            failures = grade.grade_functional(sol, cases, fn_name)
+        except Exception as e:
+            failures = [{"name": c["name"], "expected": str(c["output"])[:160],
+                         "got": f"<grader error: {e}>", "stderr": ""} for c in cases]
+        total += len(cases)
+        if failures and failures[0].get("name") == "compile":
+            # One import/compile error means every functional case failed.
+            f = failures[0]
+            fail = {"input": "(all functional cases)",
+                    "expected": f"callable {fn_name}",
+                    "got": str(f.get("got", ""))[:400]}
+        else:
+            passed += len(cases) - len(failures)
+            if failures and fail is None:
+                f = failures[0]
+                case = by_name.get(f.get("name"), {})
+                fail = {"input": (case.get("input") or "")[:600],
+                        "expected": str(f.get("expected", ""))[:400],
+                        "got": str(f.get("got", ""))[:400]}
+    return {"ran": True, "passed": passed, "total": total, "fail": fail}
 
 
 def _sample_feedback(res):
@@ -569,7 +653,8 @@ def _sample_feedback(res):
 
 # --- public entry point ----------------------------------------------------
 
-def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, ws_root=None):
+def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
+                     ws_root=None, fn_name=None):
     log = log or (lambda *a, **k: None)
     cfg = _config()
     rs = _roles()
@@ -581,6 +666,7 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
     finalizers = rs.ordered("finalize")
     if not (bootstrap and managers and loop_workers and finalizers):
         raise ValueError("roles.json needs a role in each of bootstrap, manage, loop, finalize")
+    revision_stats = {"rounds": 0, "needs_work": 0, "solved": 0, "finalize_revisions": 0}
 
     ws = os.path.join(ws_root or cfg.workspace, _slug(problem_text))
     os.makedirs(ws, exist_ok=True)
@@ -589,7 +675,8 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
         _write(ws, f, "")
     _write(ws, "task.md", problem_text)
     _record(ws, {"_meta": True, "t": time.time(), "model": cfg.model,
-                 "kind": spec["kind"], "max_iters": cfg.max_iters, "problem": problem_text,
+                 "kind": spec["kind"], "max_iters": cfg.max_iters,
+                 "max_revisions": cfg.max_revisions, "problem": problem_text,
                  "config_path": str(cfg.path), "roles_path": str(rs.path),
                  "roles": [r["id"] for r in rs.all],
                  "handoff_budgets": {
@@ -614,6 +701,7 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
             problem_text, spec, ws, tasks, proposals, "ideation complete", log, role=role)
     _save_tasks(ws, tasks)
 
+    art_name = "solution.py" if spec["kind"] == "code" else "answer.md"
     iters, prev_desc = 0, None
     while status == "continue" and next_desc and iters < cfg.max_iters:
         if prev_desc is not None and next_desc.strip().lower() == prev_desc.strip().lower():
@@ -622,39 +710,132 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
         prev_desc = next_desc
         iters += 1
         task = {"id": iters, "desc": next_desc, "status": "in_progress", "result": ""}
-        nexts, summaries, wrote = [], [], False
-        for role in loop_workers:
-            _, these_nexts, summary, did_write = _worker(
-                problem_text, spec, ws, task, log, role=role)
-            for n in these_nexts:
-                if n not in nexts:
-                    nexts.append(n)
-            summaries.append(summary)
-            wrote = wrote or did_write
-        summary = _bounded_handoff(ws, "\n".join(summaries),
-                                   MAX_SUMMARY_DIGEST_CHARS * 2, "worker results", log)
-        res = None
-        if spec["kind"] == "code" and tests and wrote:
-            res = _run_samples(ws, tests)
-            if res.get("ran"):
-                summary = _sample_feedback(res) + summary
-                log(f"    [samples] {res['passed']}/{res['total']} public tests passed")
+        feedback, approved, solved = "", False, False
+        summary, res = "", None
+        # One worker role runs up to max_revisions rounds on this task: the
+        # first round writes (or rewrites) a solution, later rounds review and
+        # improve it. The prompt prefix is fixed for the whole cycle, so a
+        # revise round drops the stale solution while reusing earlier context.
+        prefix = _work_prefix(problem_text, spec, ws, task, log)
+        for round_no in range(1, cfg.max_revisions + 1):
+            nexts, summaries, wrote = [], [], False
+            solved, issues = False, ""
+            revision_stats["rounds"] += 1
+            for role in loop_workers:
+                _, these_nexts, worker_summary, did_write, did_solve, work_issues = _worker(
+                    problem_text, spec, ws, task, log, role=role,
+                    feedback=feedback, round_no=round_no,
+                    total_rounds=cfg.max_revisions,
+                    keep_context=round_no > 1, prefix=prefix)
+                for n in these_nexts:
+                    if n not in nexts:
+                        nexts.append(n)
+                summaries.append(worker_summary)
+                wrote = wrote or did_write
+                solved = solved or did_solve
+                if work_issues:
+                    issues = (issues + "\n" + work_issues).strip()
+            summary = _bounded_handoff(ws, "\n".join(summaries),
+                                       MAX_SUMMARY_DIGEST_CHARS * 2, "worker results", log)
+            res = None
+            if (spec["kind"] == "code" and tests
+                    and _read(ws, "solution.py").strip()):
+                res = _run_samples(ws, tests, fn_name)
+                if res.get("ran"):
+                    summary = _sample_feedback(res) + summary
+                    log(f"    [samples] {res['passed']}/{res['total']} public tests passed")
+            has_art = bool(_read(ws, art_name).strip())
+            samples_ok = not (res and res.get("ran") and res["passed"] < res["total"])
+            approved = solved and has_art and samples_ok
+            if approved:
+                revision_stats["solved"] += 1
+                log(f"    [worker] task {task['id']} solved after {round_no} round(s)")
+                break
+            revision_stats["needs_work"] += 1
+            feedback = issues
+            if not samples_ok:
+                feedback = (_sample_feedback(res) + feedback).strip()
+            if not feedback:
+                feedback = ("The worker did not mark the current work solved; review it "
+                            "again and fix any remaining correctness or edge-case problems.")
+        verdict_line = ("worker solved the current work" if approved
+                        else "worker did NOT mark the current work solved. Issues: "
+                             + (feedback or "(none stated)"))
+        summary = f"[WORK: {verdict_line}] " + summary
         for role in managers:
             status, next_desc, tasks = _primary_manage(
                 problem_text, spec, ws, tasks, nexts, summary, log, role=role)
-        if res and res.get("ran") and res["passed"] < res["total"] and status == "done":
+        samples_ok = not (res and res.get("ran") and res["passed"] < res["total"])
+        if status == "done" and not approved:
+            status = "continue"
+            if not next_desc:
+                next_desc = (feedback or
+                             "Revise the solution to address the remaining issues.")
+            log("    [primary-manage] overriding 'done' -- worker did not mark the work solved")
+        if status == "done" and not samples_ok:
             status = "continue"
             if not next_desc:
                 next_desc = "The solution fails the public sample tests; fix it or try a different approach."
             log("    [primary-manage] overriding 'done' -- sample tests still failing")
         _save_tasks(ws, tasks)
 
-    if status == "done" and _has_answer(ws, spec):
-        log("    [finalize] skipped (primary marked done)")
-    else:
+    # Always produce a definitive final artifact, then let the worker review
+    # and revise it. For code we use the public samples as the gate; for math
+    # we use the worker's own solved verdict. Both are bounded by max_revisions.
+    pre_art = _read(ws, art_name)
+    pre_res = None
+    if spec["kind"] == "code" and tests and pre_art.strip():
+        pre_res = _run_samples(ws, tests, fn_name)
+    final_task = {"id": 0, "desc": "finalize"}
+    final_prefix = _work_prefix(problem_text, spec, ws, final_task, log, finalize=True)
+
+    def _finalize_round(round_no, feedback=""):
+        solved_any, issues = False, ""
         for role in finalizers:
-            _worker(problem_text, spec, ws, {"id": 0, "desc": "finalize"},
-                    log, role=role, finalize=True)
+            _, _, _, _, did_solve, work_issues = _worker(
+                problem_text, spec, ws, final_task, log, role=role, finalize=True,
+                feedback=feedback, round_no=round_no,
+                total_rounds=cfg.max_revisions + 1,
+                keep_context=round_no > 1, prefix=final_prefix)
+            solved_any = solved_any or did_solve
+            if work_issues:
+                issues = (issues + "\n" + work_issues).strip()
+        return solved_any, issues
+
+    final_solved, final_issues = _finalize_round(1)
+    for eval_round in range(1, cfg.max_revisions + 2):
+        res = None
+        if spec["kind"] == "code" and tests and _read(ws, "solution.py").strip():
+            res = _run_samples(ws, tests, fn_name)
+        samples_ok = not (res and res.get("ran") and res["passed"] < res["total"])
+        if spec["kind"] == "code" and tests:
+            ok = bool(res and res.get("ran")) and samples_ok
+        else:
+            ok = final_solved
+        if ok:
+            if eval_round > 1:
+                log(f"    [finalize] accepted after {eval_round - 1} revision round(s)")
+            break
+        feedback = ""
+        if not samples_ok:
+            feedback = _sample_feedback(res)
+        feedback = (feedback + "\n" + final_issues).strip()
+        if not feedback:
+            feedback = "Review the current final solution again and fix any remaining defects."
+        if eval_round > cfg.max_revisions:
+            log("    [finalize] revision budget exhausted; keeping the revised artifact")
+            break
+        log(f"    [finalize] revision round {eval_round + 1}/{cfg.max_revisions + 1}")
+        revision_stats["finalize_revisions"] += 1
+        final_solved, final_issues = _finalize_round(eval_round + 1, feedback)
+    # A finalize rewrite must not lose an artifact that already passed every
+    # public sample; restore the pre-finalize version if it regressed.
+    if (spec["kind"] == "code" and pre_res and pre_res.get("ran")
+            and pre_res["passed"] == pre_res["total"] and pre_art.strip()):
+        post_res = _run_samples(ws, tests, fn_name)
+        if not post_res.get("ran") or post_res["passed"] < post_res["total"]:
+            _write(ws, "solution.py", pre_art)
+            log("    [finalize] restored the pre-finalize solution (public samples regressed)")
 
     if status_out is not None:
         status_out["ws"] = ws
@@ -667,6 +848,13 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None, 
         status_out["truncated_calls"] = sum(1 for r in recs if r.get("finish_reason") == "length")
         status_out["truncated_roles"] = HANDOFF["truncated_roles"]
         status_out["compacted_handoffs"] = HANDOFF["compacted"]
+        status_out["max_revisions"] = cfg.max_revisions
+        status_out["status"] = status
+        status_out["iters"] = iters
+        status_out["revision_rounds"] = revision_stats["rounds"]
+        status_out["revision_needs_work"] = revision_stats["needs_work"]
+        status_out["revision_solved"] = revision_stats["solved"]
+        status_out["finalize_revisions"] = revision_stats["finalize_revisions"]
         status_out["handoff_budgets"] = {
             "plan": _plan_budget(),
             "notes": _team_notes_budget(),

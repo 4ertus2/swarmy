@@ -1,6 +1,7 @@
 {
   "model": "local-llama.cpp",
   "max_iters": 4,
+  "max_revisions": 2,
   "strict_format": true,
   "max_tasks": 12,
   "workspace": "run/ws",

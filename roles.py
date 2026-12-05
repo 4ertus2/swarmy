@@ -12,17 +12,20 @@ from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).with_name("roles.json")
 STAGES = ("bootstrap", "manage", "loop", "helper", "finalize")
-BEHAVIORS = ("plan", "ideate", "manage", "implement", "summarize_cutoff", "summarize_context")
+BEHAVIORS = ("plan", "ideate", "manage", "implement",
+             "summarize_cutoff", "summarize_context")
 _PLACEHOLDER = re.compile(r"{{([A-Za-z_]+)}}")
 _BUILTIN_VALUES = ("domain", "solver_system", "sections", "strict_rule")
 
 
 def format_rule(first, *rest):
     others = "".join(f", then the literal line '### {r}'" for r in rest)
+    code_rule = ("Do NOT solve the problem and do NOT write code -- a later worker "
+                 "does that. ")
     return ("\n\nTHE FORMAT IS MANDATORY AND YOUR REPLY IS PARSED BY A PROGRAM. "
             f"Begin your reply with the literal line '### {first}'{others}. "
             "Write nothing before the first header and nothing outside these sections. "
-            "Do NOT solve the problem and do NOT write code -- a later worker does that. "
+            f"{code_rule}"
             "A reply without these exact header lines is discarded.")
 
 
@@ -55,7 +58,8 @@ def render_system(role, spec, strict):
     if isinstance(sections, dict):
         sections = sections.get(spec.get("kind"), sections.get("default", []))
     section_text = "\n".join(f"### {s['name']}\n{s['body']}" for s in sections)
-    strict_rule = format_rule(*[s["name"] for s in sections]) if strict and role.get("strict") else ""
+    strict_rule = (format_rule(*[s["name"] for s in sections])
+                   if strict and role.get("strict") else "")
     values = {
         "domain": "competitive programming" if spec.get("kind") == "code" else "olympiad mathematics",
         "solver_system": spec.get("solver_system", ""),

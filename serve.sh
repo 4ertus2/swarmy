@@ -33,8 +33,7 @@ case "${1:-}" in
       --threads "$THREADS"
       --temp 0.2
       --top-p 0.9
-      --cache-ram 0
-      --no-cache-prompt
+      --cache-ram 8192
       --no-cache-idle-slots
       --reasoning off
       --reasoning-format none
