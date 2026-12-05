@@ -141,8 +141,10 @@ graded call-based through `grade.grade_functional()` and require the Solution me
 name passed with `--fn-name`. Only the supplied public cases reach the loop; private
 oracle data is never placed in a prompt.
 
-`serve.sh start|stop|log [N]` controls the single server. `MTP=on` is selected before
-startup; `CTX` defaults to 16384, and `THREADS` is overridable. `--max-tokens` and
+`serve.sh start|stop|log [N]` controls the single server and refuses to start a
+second `llama-server`. `MTP=on` is always selected before startup; `CTX`
+defaults to 16384, and `THREADS` defaults to half of `nproc` (the physical cores,
+not the hyper-threads). `--max-tokens` and
 `make_chat()` default to 4096. These defaults come from the 16k/4k weak-model run,
 which scored 66/66 with zero truncations versus 24/66 at 8192/2048. `make_chat.py`
 builds the chat function and calls `POST /slots/0?action=erase` before a role call,
