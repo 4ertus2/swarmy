@@ -126,6 +126,11 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
                                 "finish_reason": choice.get("finish_reason"),
                                 "completion_tokens": usage.get("completion_tokens", tm.get("predicted_n")),
                                 "prompt_tokens": usage.get("prompt_tokens", tm.get("prompt_n")),
+                                "prompt_n": tm.get("prompt_n"),
+                                "cache_n": tm.get("cache_n"),
+                                "prompt_ms": tm.get("prompt_ms"),
+                                "predicted_n": tm.get("predicted_n"),
+                                "predicted_ms": tm.get("predicted_ms"),
                                 "provider": "local-llama.cpp", "attempts": attempt,
                                 "server_tps": tm.get("predicted_per_second"),
                                 "keep_context": keep_context,
@@ -134,6 +139,9 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
                         log({"t": round(time.time() - t0, 2), "role": role(messages),
                              "attempt": attempt, "finish_reason": choice.get("finish_reason"),
                              "completion_tokens": meta.get("completion_tokens") if meta else None,
+                             "prompt_tokens": meta.get("prompt_tokens") if meta else None,
+                             "prompt_n": meta.get("prompt_n") if meta else None,
+                             "cache_n": meta.get("cache_n") if meta else None,
                              "keep_context": keep_context, "erased": erased})
                         return content
                 else:

@@ -13,6 +13,8 @@ CTX="${CTX:-16384}"
 MTP="${MTP:-on}"
 SPEC_N_MAX="${SPEC_N_MAX:-4}"
 SPEC_P_MIN="${SPEC_P_MIN:-0.6}"
+CACHE_RAM="${CACHE_RAM:-8192}"
+CTX_CHECKPOINTS="${CTX_CHECKPOINTS:-2}"
 PIDFILE="$RUN/server.pid"
 
 mkdir -p "$RUN"
@@ -39,8 +41,8 @@ case "${1:-}" in
       --threads "$THREADS"
       --temp 0.2
       --top-p 0.9
-      --cache-ram 8192
-      --no-cache-idle-slots
+      --cache-ram "$CACHE_RAM"
+      --ctx-checkpoints "$CTX_CHECKPOINTS"
       --reasoning off
       --reasoning-format none
       --no-reasoning-preserve

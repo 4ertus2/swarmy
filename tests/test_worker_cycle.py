@@ -17,13 +17,15 @@ WRONG = "class Solution:\n    def add(self, a, b):\n        return a - b\n"
 RIGHT = "class Solution:\n    def add(self, a, b):\n        return a + b\n"
 SECRET = "PRIVATE_ORACLE_SECRET_4f9a"
 
-state = {"manager": 0, "worker": 0, "worker_prompts": [], "keep_context": []}
+state = {"manager": 0, "worker": 0, "worker_prompts": [], "worker_prefixes": [],
+         "worker_suffixes": [], "worker_layouts": [], "keep_context": []}
 MODE = "happy"
 
 
 def fake_chat(_model, messages, temperature=0.0, meta=None):
     sysmsg = messages[0]["content"]
     user = messages[-1]["content"]
+    full = "\n".join(m["content"] for m in messages)
     if meta is not None:
         meta["finish_reason"] = "stop"
         meta["completion_tokens"] = 1
@@ -41,14 +43,17 @@ def fake_chat(_model, messages, temperature=0.0, meta=None):
     if "WORKER" in sysmsg:
         state["worker"] += 1
         state["worker_prompts"].append(user)
+        state["worker_prefixes"].append(messages[1]["content"] if len(messages) > 2 else "")
+        state["worker_suffixes"].append(user)
+        state["worker_layouts"].append([m["role"] for m in messages])
         state["keep_context"].append(bool((meta or {}).get("keep_context")))
         if MODE == "never_solved":
             return (f"### CODE\n```python\n{WRONG}```\n### NOTES\n- add\n"
                     "### NEXT\nnone\n### REVIEW\nStill subtracts.\n"
                     "### STATUS\ncontinue")
-        if "DEFINITIVE" in user:
+        if "DEFINITIVE" in full:
             code = RIGHT
-        elif "There is NO current solution" in user:
+        elif "There is NO current solution" in full:
             code = WRONG
         else:
             code = RIGHT
@@ -94,13 +99,15 @@ def main():
         transcript = (ws / "transcript.jsonl").read_text()
 
         # First round wrote because there was no solution; second round reviewed
-        # and improved it. Both share an identical cacheable prefix.
-        assert "There is NO current solution" in state["worker_prompts"][0]
-        assert "There IS an intermediate solution" in state["worker_prompts"][1]
-        assert "KNOWN ISSUES TO FIX" in state["worker_prompts"][1]
-        p0 = state["worker_prompts"][0].split("CURRENT WORK:")[0]
-        p1 = state["worker_prompts"][1].split("CURRENT WORK:")[0]
-        assert p0 == p1
+        # and improved it. The prefix is its own user turn and is identical
+        # across rounds, so llama.cpp can checkpoint at the suffix boundary.
+        assert state["worker_layouts"][0] == ["system", "user", "user"]
+        assert state["worker_layouts"][1] == ["system", "user", "user"]
+        assert state["worker_prefixes"][0] == state["worker_prefixes"][1]
+        assert state["worker_suffixes"][0] != state["worker_suffixes"][1]
+        assert "There is NO current solution" in state["worker_suffixes"][0]
+        assert "There IS an intermediate solution" in state["worker_suffixes"][1]
+        assert "KNOWN ISSUES TO FIX" in state["worker_suffixes"][1]
         assert state["keep_context"][0] is False
         assert state["keep_context"][1] is True
 
@@ -125,7 +132,8 @@ def main():
         # samples keep failing; a manager 'done' must be overridden and both the
         # per-task and finalize revision budgets must be respected.
         MODE = "never_solved"
-        state = {"manager": 0, "worker": 0, "worker_prompts": [], "keep_context": []}
+        state = {"manager": 0, "worker": 0, "worker_prompts": [], "worker_prefixes": [],
+                 "worker_suffixes": [], "worker_layouts": [], "keep_context": []}
         tmp2 = Path(tempfile.mkdtemp(prefix="worker-cycle-reject-", dir=ROOT / ".cache"))
         try:
             logs = []

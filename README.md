@@ -1,8 +1,10 @@
 # swarmy — local swarm AI runner
 
 One llama.cpp process, one slot, fresh context per role, shared on-disk ledger.
-Within a worker revision cycle the prompt prefix is kept stable so the server can
-reuse that KV cache and only the current solution plus feedback are re-evaluated.
+Within a worker revision cycle the stable prefix is sent as its own user turn and
+the volatile suffix as the next one. llama.cpp creates a context checkpoint at
+that user-message boundary, so a revision round restores the prefix state and
+only re-evaluates the current solution plus feedback.
 The role loop is derived from [GVS5H](https://github.com/slee-persis/GVS5H)'s multi-agent escalation harness, but this repo
 is a standalone runner for swarm-style solving of any task.
 
@@ -144,14 +146,18 @@ oracle data is never placed in a prompt.
 `serve.sh start|stop|log [N]` controls the single server and refuses to start a
 second `llama-server`. `MTP=on` is always selected before startup; `CTX`
 defaults to 16384, and `THREADS` defaults to half of `nproc` (the physical cores,
-not the hyper-threads). `--max-tokens` and
+not the hyper-threads). `CACHE_RAM` defaults to 8192 MiB and `CTX_CHECKPOINTS`
+defaults to 2, enough for the prefix-start and suffix-start checkpoints without
+keeping the default 32 full-state copies. `--max-tokens` and
 `make_chat()` default to 4096. These defaults come from the 16k/4k weak-model run,
 which scored 66/66 with zero truncations versus 24/66 at 8192/2048. `make_chat.py`
 builds the chat function and calls `POST /slots/0?action=erase` before a role call,
 except inside a worker revision cycle: later rounds set `keep_context`, skip the
-erase, and enable `cache_prompt` so the stable prompt prefix is reused while the
-old solution suffix is dropped. `solve.py` injects the chat function into the
-local `multiagent.py` loop.
+erase, and enable `cache_prompt`. The stable prefix is a separate user message,
+so `llama.cpp` checkpoints at the prefix/suffix boundary; the old solution suffix
+is dropped and only the new suffix is processed. `prompt_n`/`cache_n` from the
+server timings are recorded in the call log and `transcript.jsonl` so reuse is
+visible. `solve.py` injects the chat function into the local `multiagent.py` loop.
 
 The loop is derived from GVS5H `codebase/v2-current/escalation/multiagent.py`:
 its prompts and role order live in `roles.json`, its runtime settings in

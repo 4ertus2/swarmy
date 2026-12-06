@@ -112,7 +112,10 @@ def _chat(ws, role, messages, temperature, meta=None):
                  # content would silently compare a summary against a transcript.
                  "reasoning_is_summary": m.get("reasoning_is_summary"),
                  "finish_reason": m.get("finish_reason"), "completion_tokens": m.get("completion_tokens"),
-                 "prompt_tokens": m.get("prompt_tokens"), "provider": m.get("provider"),
+                 "prompt_tokens": m.get("prompt_tokens"), "prompt_n": m.get("prompt_n"),
+                 "cache_n": m.get("cache_n"), "prompt_ms": m.get("prompt_ms"),
+                 "predicted_n": m.get("predicted_n"), "predicted_ms": m.get("predicted_ms"),
+                 "provider": m.get("provider"),
                  "attempts": m.get("attempts"), "discarded": m.get("discarded"),
                  "infra_exhausted": m.get("infra_exhausted")})
     return resp
@@ -489,6 +492,21 @@ def _work_prefix(problem, spec, ws, task, log, finalize=False):
     )
 
 
+def _worker_messages(sys, prefix, suffix):
+    """Keep the cacheable prefix in its own user turn.
+
+    llama.cpp creates a context checkpoint at each user-message start. Sending
+    the stable prefix as one user turn and the volatile suffix as the next one
+    puts a checkpoint exactly at the prefix/suffix boundary, so a revision
+    round can restore the prefix state instead of reprocessing it.
+    """
+    return [
+        {"role": "system", "content": sys},
+        {"role": "user", "content": prefix},
+        {"role": "user", "content": suffix},
+    ]
+
+
 def _worker(problem, spec, ws, task, log, role=None, finalize=False,
             feedback=None, round_no=1, total_rounds=1, keep_context=False,
             prefix=None):
@@ -531,10 +549,8 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False,
     sys = _role_system(role, spec)
     wmeta = {"keep_context": keep_context} if keep_context else {}
     call_id = role.get("transcript", role["id"]).format(task_id=task["id"])
-    reply = _chat(ws, call_id, [
-        {"role": "system", "content": sys},
-        {"role": "user", "content": prefix + suffix},
-    ], temperature=role["temperature"], meta=wmeta)
+    reply = _chat(ws, call_id, _worker_messages(sys, prefix, suffix),
+                  temperature=role["temperature"], meta=wmeta)
     sec = _sections(reply)
     truncated = wmeta.get("finish_reason") == "length"
     wrote = False
