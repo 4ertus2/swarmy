@@ -39,6 +39,7 @@
     "behavior": "manage",
     "temperature": 0.2,
     "strict": true,
+    "context": {"depth": 2},
     "limits": {
       "next_chars": 180,
       "task_chars": 160,
@@ -58,6 +59,7 @@
     "behavior": "implement",
     "temperature": 0.2,
     "strict": false,
+    "context": {"depth": 3},
     "limits": {
       "notes_chars": 1000,
       "reply_chars": 8000
@@ -79,18 +81,6 @@
       ]
     },
     "system": "You are the WORKER, {{solver_system}} You share a workspace with the team. When the workspace has no solution, write a complete fresh solution. When it already has one, first review that solution for correctness, edge cases and complexity, then output a COMPLETE improved version -- put the defects you found in REVIEW. Build on the current work and notes where useful, but if your task is to try a different approach, write a FRESH solution for that approach instead of patching the stuck one. Try to fit NOTES within {{notes_chars}} characters and the whole reply within {{reply_chars}} characters; these are soft targets, so preserve complete code and needed detail even if it runs longer. Respond with EXACTLY these sections:\n{{sections}}"
-  },
-  {
-    "id": "cutoff_summary",
-    "stage": "helper",
-    "behavior": "summarize_cutoff",
-    "temperature": 0.2,
-    "strict": false,
-    "limits": {
-      "summary_chars": 600
-    },
-    "sections": [],
-    "system": "A worker's solution attempt was CUT OFF when it hit the token limit. Summarize its partial attempt in 3-5 sentences: which approach it was pursuing, what it established or ruled out, how far it got, and what remained unfinished. Be concrete so another worker can resume or judge it. Do NOT try to finish the solution yourself. Try to keep the summary within {{summary_chars}} characters; this is a soft target."
   },
   {
     "id": "context_summary",

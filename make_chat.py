@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Build a local llama.cpp chat() function with a fresh context per role.
+"""Build a local llama.cpp chat() function that keeps prompt-cache state.
+
+The slot is reset once per solve via ``chat.reset_context``. Individual role
+calls never erase it, so llama.cpp can restore the previous role's checkpoint
+or host-RAM prompt-cache entry when that role runs again.
 
 No GVS5H imports: wiring the chat function into GVS5H is the caller's job.
 """
@@ -88,20 +92,16 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
 
     def chat(model, messages, temperature=0.2, num_ctx=None, meta=None):
         limit = max_tokens
-        keep_context = bool((meta or {}).get("keep_context"))
         payload = {
             "model": "local-qwen",
             "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
             "temperature": temperature, "top_p": 0.9,
             "max_tokens": limit, "stream": False,
-            "cache_prompt": keep_context,
+            "cache_prompt": True,
         }
         t0 = time.time()
         last_error = ""
         for attempt in range(1, ATTEMPTS + 1):
-            erased = None
-            if not keep_context:
-                erased = reset_context()
             box = {}
             th = threading.Thread(target=one_request, args=(payload, box), daemon=True)
             th.start()
@@ -133,8 +133,6 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
                                 "predicted_ms": tm.get("predicted_ms"),
                                 "provider": "local-llama.cpp", "attempts": attempt,
                                 "server_tps": tm.get("predicted_per_second"),
-                                "keep_context": keep_context,
-                                "erased": erased,
                             })
                         log({"t": round(time.time() - t0, 2), "role": role(messages),
                              "attempt": attempt, "finish_reason": choice.get("finish_reason"),
@@ -142,7 +140,9 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
                              "prompt_tokens": meta.get("prompt_tokens") if meta else None,
                              "prompt_n": meta.get("prompt_n") if meta else None,
                              "cache_n": meta.get("cache_n") if meta else None,
-                             "keep_context": keep_context, "erased": erased})
+                             "context_depth": meta.get("context_depth") if meta else None,
+                             "common_leading_messages":
+                                 meta.get("common_leading_messages") if meta else None})
                         return content
                 else:
                     code = box.get("code")
@@ -160,4 +160,8 @@ def make_chat(base_url=DEFAULT_URL, max_tokens=4096, timeout=900, call_log=None)
         log({"t": round(time.time() - t0, 2), "role": role(messages), "error": last_error[:300]})
         return ""
 
+    # multiagent_solve() calls this once at the start of a solve. Role calls
+    # themselves never erase the slot: doing so would discard the checkpoints
+    # and host prompt-cache state that make cross-role reuse possible.
+    chat.reset_context = reset_context
     return chat

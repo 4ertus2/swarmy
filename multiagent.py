@@ -27,6 +27,8 @@ DEFAULT_ROLES_PATH = role_config.DEFAULT_PATH
 # crop regression is visible without reading transcripts by hand.
 HANDOFF = {"compacted": 0, "truncated_roles": 0}
 HANDOFF_CACHE = {}
+# Previous request per role, used only for context-reuse diagnostics.
+_PREV_PROMPTS = {}
 
 
 def configure(config_path=None, roles_path=None):
@@ -101,8 +103,25 @@ def _record(ws, rec):
         f.write(json.dumps(rec) + "\n")
 
 
+def _common_leading(prev, cur):
+    """Count byte-identical leading messages in two role requests."""
+    n = 0
+    for a, b in zip(prev or [], cur or []):
+        if a.get("role") != b.get("role") or (a.get("content") or "") != (b.get("content") or ""):
+            break
+        n += 1
+    return n
+
+
 def _chat(ws, role, messages, temperature, meta=None):
     m = meta if meta is not None else {}
+    reuse_key = m.get("reuse_key") or role
+    common = _common_leading(_PREV_PROMPTS.get(reuse_key), messages)
+    depth = m.get("context_depth", 0) or 0
+    m["common_leading_messages"] = common
+    m["reused_leading_messages"] = min(common, depth) if depth else 0
+    _PREV_PROMPTS[reuse_key] = [
+        {"role": x.get("role"), "content": x.get("content")} for x in messages]
     resp = chat(_config().model, messages, temperature=temperature, meta=m)
     _record(ws, {"t": time.time(), "role": role, "request": messages, "response": resp,
                  "reasoning": m.get("reasoning"), "thinking_blocks": m.get("thinking_blocks"),
@@ -117,7 +136,10 @@ def _chat(ws, role, messages, temperature, meta=None):
                  "predicted_n": m.get("predicted_n"), "predicted_ms": m.get("predicted_ms"),
                  "provider": m.get("provider"),
                  "attempts": m.get("attempts"), "discarded": m.get("discarded"),
-                 "infra_exhausted": m.get("infra_exhausted")})
+                 "infra_exhausted": m.get("infra_exhausted"),
+                 "reuse_key": reuse_key, "context_depth": depth,
+                 "common_leading_messages": common,
+                 "reused_leading_messages": m["reused_leading_messages"]})
     return resp
 
 
@@ -405,7 +427,8 @@ def _ideation_worker(problem, spec, ws, log, role=None):
     return proposals
 
 
-def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role=None):
+def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role=None,
+                    prefix=None):
     role = role or _role("primary_manage")
     kind = spec["kind"]
     cur = _work_handoff(ws, _read(ws, "solution.py" if kind == "code" else "answer.md").strip(), log)
@@ -416,17 +439,18 @@ def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role
     ) or "(none)"
     prop_lines = "\n".join(f"- {p}" for p in proposals) or "(none)"
     sys = _role_system(role, spec)
-    wmeta = {}
-    reply = _chat(ws, role["id"], [
-        {"role": "system", "content": sys},
-        {"role": "user", "content": (
-            f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
-            f"CURRENT {'SOLUTION' if kind == 'code' else 'ANSWER'}:\n"
-            f"{cur or '(none yet)'}\n\nNOTES:\n{notes}\n\n"
-            f"CURRENT TASK LIST:\n{task_lines}\n\nLATEST WORKER RESULT: {last_summary}\n\n"
-            f"PROPOSED NEW STEPS:\n{prop_lines}"
-        )},
-    ], temperature=role["temperature"], meta=wmeta)
+    stable = prefix if prefix is not None else _stable_prefix(problem, spec, ws, log)
+    volatile = (
+        f"CURRENT {'SOLUTION' if kind == 'code' else 'ANSWER'}:\n"
+        f"{cur or '(none yet)'}\n\nNOTES:\n{notes}\n\n"
+        f"CURRENT TASK LIST:\n{task_lines}\n\nLATEST WORKER RESULT: {last_summary}\n\n"
+        f"PROPOSED NEW STEPS:\n{prop_lines}"
+    )
+    depth = role_config.context_depth(role)
+    wmeta = {"reuse_key": role["id"], "context_depth": depth}
+    reply = _chat(ws, role["id"],
+                  _context_messages(sys, [stable], volatile, depth),
+                  temperature=role["temperature"], meta=wmeta)
     if wmeta.get("finish_reason") == "length":
         # Never parse a half-written task list or a partial status line.
         HANDOFF["truncated_roles"] += 1
@@ -450,81 +474,70 @@ def _primary_manage(problem, spec, ws, tasks, proposals, last_summary, log, role
     return status, nxt, curated
 
 
-def _summarize_cutoff(ws, reply, task_desc):
-    role = _roles().first("summarize_cutoff")
-    txt = _strip_think(reply) or reply
-    # At 16k ctx / <=4k output the whole partial reply fits. No head/tail
-    # excerpt is sent, so the summarizer never receives a broken instruction.
-    src = (txt if len(txt) <= MAX_SUMMARY_INPUT_CHARS
-           else _summarize_context(ws, txt, "cut-off attempt"))
-    sysmsg = _role_system(role, {})
-    s = _chat(ws, role["id"], [
-        {"role": "system", "content": sysmsg},
-        {"role": "user", "content": (
-            f"TASK: {task_desc}\n\nCUT-OFF ATTEMPT (COMPLETE TEXT RECEIVED):\n{src}"
-        )},
-    ], temperature=role["temperature"])
-    out = _strip_think(s).strip() or "(the cut-off attempt could not be summarized)"
-    limit = _summary_budget(role["id"])
-    if len(out) > limit:
-        out = _complete_lines(out) or out
-    return out[:limit]
+def _stable_prefix(problem, spec, ws, log):
+    """Stable problem+plan block, frozen once per solve.
 
-
-def _work_prefix(problem, spec, ws, task, log, finalize=False):
-    """Stable prompt prefix shared by every round of one work cycle.
-
-    The prefix stays byte-identical across rounds: llama.cpp reuses the KV cache
-    for a common prompt prefix, so only the volatile suffix (the current
-    solution and this round's feedback) is evaluated again. A previous round's
-    solution and issue list therefore expire from the prompt while the problem,
-    plan, notes and task remain cached.
+    This block is byte-identical for the manager, the worker and finalize, so
+    llama.cpp can restore their saved state whenever another role has run in
+    between. Task, notes, the current solution and feedback stay out of it.
     """
+    return (
+        f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
+        f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), _plan_budget(), 'plan', log)}"
+    )
+
+
+def _work_cycle(ws, task, log, finalize=False):
+    """Task goal plus notes snapshot, frozen for one worker revision cycle."""
     goal = (
         "Produce the DEFINITIVE final solution now, using all notes and current work."
         if finalize else f"Complete this task: {task['desc']}"
     )
     return (
-        f"PROBLEM:\n{_bounded_handoff(ws, problem, MAX_WORK_HANDOFF_CHARS, 'problem', log)}\n\n"
-        f"PLAN:\n{_bounded_handoff(ws, _read(ws, 'plan.md'), _plan_budget(), 'plan', log)}\n\n"
-        f"NOTES:\n{_bounded_handoff(ws, _read(ws, 'notes.md'), _team_notes_budget(), 'team notes', log)}\n\n"
-        f"YOUR TASK: {_bounded_handoff(ws, goal, MAX_SUMMARY_DIGEST_CHARS, 'worker task', log)}"
+        f"YOUR TASK: {_bounded_handoff(ws, goal, MAX_SUMMARY_DIGEST_CHARS, 'worker task', log)}\n\n"
+        f"NOTES:\n{_bounded_handoff(ws, _read(ws, 'notes.md'), _team_notes_budget(), 'team notes', log)}"
     )
 
 
-def _worker_messages(sys, prefix, suffix):
-    """Keep the cacheable prefix in its own user turn.
+def _context_messages(sys, segments, volatile, depth):
+    """Build a prompt whose first ``depth`` messages may be reused.
 
-    llama.cpp creates a context checkpoint at each user-message start. Sending
-    the stable prefix as one user turn and the volatile suffix as the next one
-    puts a checkpoint exactly at the prefix/suffix boundary, so a revision
-    round can restore the prefix state instead of reprocessing it.
+    ``segments`` are the stable user turns in order and ``volatile`` is the
+    part that changes every round. Messages beyond the configured depth are
+    folded into the volatile turn, so the longest common prefix shrinks when
+    one of the stable turns changes (for example when a new task is assigned).
     """
-    return [
-        {"role": "system", "content": sys},
-        {"role": "user", "content": prefix},
-        {"role": "user", "content": suffix},
-    ]
+    keep = max(0, int(depth or 0) - 1)
+    stable = [s for s in segments[:keep] if s]
+    merged = [s for s in segments[keep:] if s]
+    if volatile:
+        merged.append(volatile)
+    out = [{"role": "system", "content": sys}]
+    out.extend({"role": "user", "content": s} for s in stable)
+    out.append({"role": "user", "content": "\n\n".join(merged)})
+    return out
 
 
 def _worker(problem, spec, ws, task, log, role=None, finalize=False,
-            feedback=None, round_no=1, total_rounds=1, keep_context=False,
-            prefix=None):
+            feedback=None, round_no=1, total_rounds=1, prefix=None, cycle=None):
     """Write a solution when none exists, or review and improve the current one.
 
     A single worker role does both jobs. With an empty workspace it writes a
     fresh solution; once a solution exists it reviews that solution, reports
     concrete defects in REVIEW, and outputs a complete improved version.
 
-    ``keep_context`` skips the slot erase and enables prompt-cache reuse. The
-    caller passes the same ``prefix`` for every round so only the volatile
-    suffix changes.
+    ``prefix`` is the solve-wide problem+plan block and ``cycle`` is the task
+    plus notes snapshot for this revision cycle. Both are passed in frozen so
+    every round shares a byte-identical leading context; only the final
+    current-work/feedback turn changes.
     """
     role = role or _role("finalize" if finalize else "worker")
     kind = spec["kind"]
     art = "solution.py" if kind == "code" else "answer.md"
     if prefix is None:
-        prefix = _work_prefix(problem, spec, ws, task, log, finalize=finalize)
+        prefix = _stable_prefix(problem, spec, ws, log)
+    if cycle is None:
+        cycle = _work_cycle(ws, task, log, finalize=finalize)
     cur = _work_handoff(ws, _read(ws, art), log)
     known = ""
     if (feedback or "").strip():
@@ -547,10 +560,16 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False,
         f"correct; otherwise return 'continue'." + known
     )
     sys = _role_system(role, spec)
-    wmeta = {"keep_context": keep_context} if keep_context else {}
+    depth = role_config.context_depth(role)
+    wmeta = {"reuse_key": role["id"], "context_depth": depth}
     call_id = role.get("transcript", role["id"]).format(task_id=task["id"])
-    reply = _chat(ws, call_id, _worker_messages(sys, prefix, suffix),
+    reply = _chat(ws, call_id,
+                  _context_messages(sys, [prefix, cycle], suffix, depth),
                   temperature=role["temperature"], meta=wmeta)
+    if depth:
+        log(f"    [context:{role['id']}] round {round_no}: reused "
+            f"{wmeta.get('reused_leading_messages', 0)}/{depth} leading messages, "
+            f"cache {wmeta.get('cache_n')}/{wmeta.get('prompt_n')} tokens")
     sec = _sections(reply)
     truncated = wmeta.get("finish_reason") == "length"
     wrote = False
@@ -574,13 +593,19 @@ def _worker(problem, spec, ws, task, log, role=None, finalize=False,
     status = sec.get("STATUS", "continue").strip().lower()
     if truncated and not finalize:
         HANDOFF["truncated_roles"] += 1
-        digest = _summarize_cutoff(ws, reply, task["desc"])
+        # The revision cycle can retry with feedback, so a separate summary call
+        # is unnecessary. Keep only complete lines and bound them deterministically.
+        partial = _complete_lines(sec.get("REVIEW", "")) or _complete_lines(_strip_think(reply))
+        partial = partial[:MAX_SUMMARY_DIGEST_CHARS]
         summary = (f"worker EXCEEDED THE TOKEN LIMIT and was cut off before finishing task: "
                    f"{task['desc']}. No complete solution was produced -- the approach was "
                    f"too long to finish in one call, so prefer a simpler or different approach "
-                   f"next. Summary of its partial thinking: {digest}")
-        log(f"    [worker] task {task['id']} -> CUT OFF at token limit; summarized full partial reply")
-        return "continue", nexts, summary, wrote, False, digest
+                   f"next." + (f" Partial review: {partial}" if partial else ""))
+        issues = ("The previous attempt was cut off at the token limit. Use a simpler "
+                  "approach and finish within the output budget."
+                  + (f" Partial review: {partial}" if partial else ""))
+        log(f"    [worker] task {task['id']} -> CUT OFF at token limit; retrying with feedback")
+        return "continue", nexts, summary, wrote, False, issues
     note_bits = _bullets(sec.get("NOTES", ""))[:2]
     digest = " ".join(note_bits)
     if len(digest) > MAX_SUMMARY_DIGEST_CHARS:
@@ -676,6 +701,12 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
     rs = _roles()
     HANDOFF.update(compacted=0, truncated_roles=0)
     HANDOFF_CACHE.clear()
+    _PREV_PROMPTS.clear()
+    # The slot is reset once per solve. Every role call after this relies on
+    # llama.cpp's checkpoint/host prompt cache instead of erasing in between.
+    reset = getattr(chat, "reset_context", None)
+    if reset is not None:
+        reset()
     bootstrap = rs.ordered("bootstrap")
     managers = rs.ordered("manage")
     loop_workers = rs.ordered("loop")
@@ -712,9 +743,14 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
             raise ValueError(f"bootstrap role {role['id']}: bad behavior {role['behavior']}")
 
     status, next_desc = "continue", ""
+    # The problem+plan block is frozen once for the whole solve and shared by
+    # manager, worker and finalize. Their system prompts differ, so llama.cpp
+    # keeps one saved KV state per role while restoring this common prefix.
+    stable = _stable_prefix(problem_text, spec, ws, log)
     for role in managers:
         status, next_desc, tasks = _primary_manage(
-            problem_text, spec, ws, tasks, proposals, "ideation complete", log, role=role)
+            problem_text, spec, ws, tasks, proposals, "ideation complete", log,
+            role=role, prefix=stable)
     _save_tasks(ws, tasks)
 
     art_name = "solution.py" if spec["kind"] == "code" else "answer.md"
@@ -730,9 +766,10 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
         summary, res = "", None
         # One worker role runs up to max_revisions rounds on this task: the
         # first round writes (or rewrites) a solution, later rounds review and
-        # improve it. The prompt prefix is fixed for the whole cycle, so a
-        # revise round drops the stale solution while reusing earlier context.
-        prefix = _work_prefix(problem_text, spec, ws, task, log)
+        # improve it. The stable block and this cycle's task/notes snapshot are
+        # frozen, so a revise round drops the stale solution while reusing the
+        # full leading context; a new task drops only the cycle snapshot.
+        cycle = _work_cycle(ws, task, log)
         for round_no in range(1, cfg.max_revisions + 1):
             nexts, summaries, wrote = [], [], False
             solved, issues = False, ""
@@ -741,8 +778,7 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
                 _, these_nexts, worker_summary, did_write, did_solve, work_issues = _worker(
                     problem_text, spec, ws, task, log, role=role,
                     feedback=feedback, round_no=round_no,
-                    total_rounds=cfg.max_revisions,
-                    keep_context=round_no > 1, prefix=prefix)
+                    total_rounds=cfg.max_revisions, prefix=stable, cycle=cycle)
                 for n in these_nexts:
                     if n not in nexts:
                         nexts.append(n)
@@ -780,7 +816,8 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
         summary = f"[WORK: {verdict_line}] " + summary
         for role in managers:
             status, next_desc, tasks = _primary_manage(
-                problem_text, spec, ws, tasks, nexts, summary, log, role=role)
+                problem_text, spec, ws, tasks, nexts, summary, log,
+                role=role, prefix=stable)
         samples_ok = not (res and res.get("ran") and res["passed"] < res["total"])
         if status == "done" and not approved:
             status = "continue"
@@ -803,7 +840,7 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
     if spec["kind"] == "code" and tests and pre_art.strip():
         pre_res = _run_samples(ws, tests, fn_name)
     final_task = {"id": 0, "desc": "finalize"}
-    final_prefix = _work_prefix(problem_text, spec, ws, final_task, log, finalize=True)
+    final_cycle = _work_cycle(ws, final_task, log, finalize=True)
 
     def _finalize_round(round_no, feedback=""):
         solved_any, issues = False, ""
@@ -812,7 +849,7 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
                 problem_text, spec, ws, final_task, log, role=role, finalize=True,
                 feedback=feedback, round_no=round_no,
                 total_rounds=cfg.max_revisions + 1,
-                keep_context=round_no > 1, prefix=final_prefix)
+                prefix=stable, cycle=final_cycle)
             solved_any = solved_any or did_solve
             if work_issues:
                 issues = (issues + "\n" + work_issues).strip()
@@ -892,6 +929,10 @@ def multiagent_solve(problem_text, spec, log=None, status_out=None, tests=None,
 def single_solve(problem_text, spec, log=None, status_out=None, tests=None, ws_root=None):
     log = log or (lambda *a, **k: None)
     cfg = _config()
+    _PREV_PROMPTS.clear()
+    reset = getattr(chat, "reset_context", None)
+    if reset is not None:
+        reset()
     ws = os.path.join(ws_root or cfg.workspace, _slug(problem_text))
     os.makedirs(ws, exist_ok=True)
     _write(ws, "task.md", problem_text)

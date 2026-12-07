@@ -12,8 +12,7 @@ from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).with_name("roles.json")
 STAGES = ("bootstrap", "manage", "loop", "helper", "finalize")
-BEHAVIORS = ("plan", "ideate", "manage", "implement",
-             "summarize_cutoff", "summarize_context")
+BEHAVIORS = ("plan", "ideate", "manage", "implement", "summarize_context")
 _PLACEHOLDER = re.compile(r"{{([A-Za-z_]+)}}")
 _BUILTIN_VALUES = ("domain", "solver_system", "sections", "strict_rule")
 
@@ -44,6 +43,27 @@ def _limit_values(role):
             raise ValueError(f"role {role['id']}: limit {key!r} must be a positive integer")
         out[key] = str(value)
     return out
+
+
+def context_depth(role):
+    """Validate and return how many leading messages a role may reuse.
+
+    ``depth`` counts the system message, so ``0`` means no context reuse,
+    ``2`` means system plus one stable user turn, and so on. Omitting the
+    ``context`` block is the same as ``depth: 0``.
+    """
+    context = role.get("context")
+    if context is None:
+        return 0
+    if not isinstance(context, dict):
+        raise ValueError(f"role {role['id']}: context must be an object")
+    unknown = set(context) - {"depth"}
+    if unknown:
+        raise ValueError(f"role {role['id']}: unknown context keys {sorted(unknown)}")
+    depth = context.get("depth", 0)
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        raise ValueError(f"role {role['id']}: context.depth must be a non-negative integer")
+    return depth
 
 
 def _render(text, values):
@@ -133,6 +153,7 @@ def load_roles(path=None):
         role.setdefault("sections", [])
         role.setdefault("limits", {})
         _limit_values(role)
+        context_depth(role)
         resolved.append(role)
     ids = [r["id"] for r in resolved]
     if len(ids) != len(set(ids)):
