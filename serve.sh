@@ -1,5 +1,6 @@
 #!/bin/bash
 # One llama.cpp process, one slot. MTP is chosen before startup via MTP=off|on.
+# Threads default to physical cores: nproc counts hyper-threads on x86.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -7,11 +8,13 @@ RUN="$ROOT/run"
 BIN="${BIN:-$HOME/src/llama.cpp/_build/bin/llama-server}"
 MODEL="${MODEL:-$HOME/llm/Qwen3.8-27B-UD-Q4_K_XL.gguf}"
 PORT="${PORT:-9931}"
-THREADS="${THREADS:-8}"
+THREADS="${THREADS:-$(( $(nproc) / 2 ))}"
 CTX="${CTX:-16384}"
 MTP="${MTP:-on}"
 SPEC_N_MAX="${SPEC_N_MAX:-4}"
 SPEC_P_MIN="${SPEC_P_MIN:-0.6}"
+CACHE_RAM="${CACHE_RAM:-4096}"
+CTX_CHECKPOINTS="${CTX_CHECKPOINTS:-8}"
 PIDFILE="$RUN/server.pid"
 
 mkdir -p "$RUN"
@@ -20,6 +23,11 @@ case "${1:-}" in
   start)
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
       echo "server already running: pid $(cat "$PIDFILE")" >&2
+      exit 1
+    fi
+    if pgrep -x llama-server >/dev/null 2>&1; then
+      echo "another llama-server is already running: $(pgrep -x llama-server | tr '\n' ' ')" >&2
+      echo "refusing to load a second model" >&2
       exit 1
     fi
     LOGFILE="$RUN/server-$(date +%Y%m%dT%H%M%S-%f).log"
@@ -33,9 +41,8 @@ case "${1:-}" in
       --threads "$THREADS"
       --temp 0.2
       --top-p 0.9
-      --cache-ram 0
-      --no-cache-prompt
-      --no-cache-idle-slots
+      --cache-ram "$CACHE_RAM"
+      --ctx-checkpoints "$CTX_CHECKPOINTS"
       --reasoning off
       --reasoning-format none
       --no-reasoning-preserve
@@ -68,6 +75,18 @@ case "${1:-}" in
           kill -0 "$PID" 2>/dev/null || break
           sleep 1
         done
+      fi
+      if kill -0 "$PID" 2>/dev/null; then
+        echo "server $PID did not exit; sending SIGKILL" >&2
+        kill -9 "$PID" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+          kill -0 "$PID" 2>/dev/null || break
+          sleep 1
+        done
+      fi
+      if kill -0 "$PID" 2>/dev/null; then
+        echo "failed to stop server $PID" >&2
+        exit 1
       fi
       rm -f "$PIDFILE"
       echo "stopped $PID"

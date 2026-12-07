@@ -12,17 +12,64 @@ from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).with_name("roles.json")
 STAGES = ("bootstrap", "manage", "loop", "helper", "finalize")
-BEHAVIORS = ("plan", "ideate", "manage", "implement", "summarize_cutoff")
+BEHAVIORS = ("plan", "ideate", "manage", "implement", "summarize_context")
 _PLACEHOLDER = re.compile(r"{{([A-Za-z_]+)}}")
+_BUILTIN_VALUES = ("domain", "solver_system", "sections", "strict_rule")
 
 
 def format_rule(first, *rest):
     others = "".join(f", then the literal line '### {r}'" for r in rest)
+    code_rule = ("Do NOT solve the problem and do NOT write code -- a later worker "
+                 "does that. ")
     return ("\n\nTHE FORMAT IS MANDATORY AND YOUR REPLY IS PARSED BY A PROGRAM. "
             f"Begin your reply with the literal line '### {first}'{others}. "
             "Write nothing before the first header and nothing outside these sections. "
-            "Do NOT solve the problem and do NOT write code -- a later worker does that. "
+            f"{code_rule}"
             "A reply without these exact header lines is discarded.")
+
+
+def _limit_values(role):
+    """Validate and stringify a role's configurable numeric limits."""
+    limits = role.get("limits", {})
+    if not isinstance(limits, dict):
+        raise ValueError(f"role {role['id']}: limits must be an object")
+    out = {}
+    for key, value in limits.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_]+", key):
+            raise ValueError(f"role {role['id']}: invalid limit name {key!r}")
+        if key in _BUILTIN_VALUES:
+            raise ValueError(f"role {role['id']}: limit {key!r} conflicts with a built-in placeholder")
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"role {role['id']}: limit {key!r} must be a positive integer")
+        out[key] = str(value)
+    return out
+
+
+def context_depth(role):
+    """Validate and return how many leading messages a role may reuse.
+
+    ``depth`` counts the system message, so ``0`` means no context reuse,
+    ``2`` means system plus one stable user turn, and so on. Omitting the
+    ``context`` block is the same as ``depth: 0``.
+    """
+    context = role.get("context")
+    if context is None:
+        return 0
+    if not isinstance(context, dict):
+        raise ValueError(f"role {role['id']}: context must be an object")
+    unknown = set(context) - {"depth"}
+    if unknown:
+        raise ValueError(f"role {role['id']}: unknown context keys {sorted(unknown)}")
+    depth = context.get("depth", 0)
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        raise ValueError(f"role {role['id']}: context.depth must be a non-negative integer")
+    return depth
+
+
+def _render(text, values):
+    for key, value in values.items():
+        text = text.replace("{{" + key + "}}", value)
+    return text
 
 
 def render_system(role, spec, strict):
@@ -31,16 +78,17 @@ def render_system(role, spec, strict):
     if isinstance(sections, dict):
         sections = sections.get(spec.get("kind"), sections.get("default", []))
     section_text = "\n".join(f"### {s['name']}\n{s['body']}" for s in sections)
-    strict_rule = format_rule(*[s["name"] for s in sections]) if strict and role.get("strict") else ""
+    strict_rule = (format_rule(*[s["name"] for s in sections])
+                   if strict and role.get("strict") else "")
     values = {
         "domain": "competitive programming" if spec.get("kind") == "code" else "olympiad mathematics",
         "solver_system": spec.get("solver_system", ""),
-        "sections": section_text,
         "strict_rule": strict_rule,
     }
-    text = role["system"]
-    for key, value in values.items():
-        text = text.replace("{{" + key + "}}", str(value))
+    values.update(_limit_values(role))
+    section_text = _render(section_text, values)
+    values["sections"] = section_text
+    text = _render(role["system"], values)
     unresolved = _PLACEHOLDER.findall(text)
     if unresolved:
         raise ValueError(f"role {role['id']}: unresolved placeholders {unresolved}")
@@ -103,6 +151,9 @@ def load_roles(path=None):
         role.setdefault("enabled", True)
         role.setdefault("strict", False)
         role.setdefault("sections", [])
+        role.setdefault("limits", {})
+        _limit_values(role)
+        context_depth(role)
         resolved.append(role)
     ids = [r["id"] for r in resolved]
     if len(ids) != len(set(ids)):

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).with_name("multiagent.json")
+DEFAULT_MAX_REVISIONS = 2
 REQUIRED = ("model", "max_iters", "strict_format", "max_tasks", "workspace", "roles")
 
 
@@ -20,6 +21,7 @@ class AgentConfig:
     max_iters: int
     strict_format: object  # bool, or "auto" for model-name detection
     max_tasks: int
+    max_revisions: int
     workspace: Path
     roles: Path
 
@@ -62,6 +64,8 @@ def load_config(path=None):
         max_iters=_positive_int(doc, "max_iters"),
         strict_format=_strict_format(doc["strict_format"]),
         max_tasks=_positive_int(doc, "max_tasks"),
+        max_revisions=(_positive_int(doc, "max_revisions")
+                       if "max_revisions" in doc else DEFAULT_MAX_REVISIONS),
         workspace=_resolve_path(doc["workspace"], p.parent),
         roles=_resolve_path(doc["roles"], p.parent),
     )
